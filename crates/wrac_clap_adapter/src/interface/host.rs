@@ -65,6 +65,27 @@ pub trait HostLifecycle: Send + Sync {
     /// Calls CLAP `host.request_restart`. `[non-realtime & thread-safe]`
     fn request_restart(&self);
 
+    /// Asks the host to compensate for `frames` of latency that the plugin already
+    /// applies while processing, without waiting for a reactivation. Hosts without
+    /// live latency support are asked to reactivate the plugin instead.
+    ///
+    /// Callers must keep to the following:
+    /// - Use it only for a latency change that reaches the audio right away. A change
+    ///   that waits for the next `activate` goes through [`Self::request_restart`]: a
+    ///   host with live latency support does not reactivate, so its compensation would
+    ///   run ahead of the audio.
+    /// - `PluginLatencyExtension::latency_frames` keeps returning the value of the
+    ///   current activation until the next one, as CLAP requires. The live value
+    ///   travels through this call only.
+    /// - Call it for every change of the applied latency, including a change back to
+    ///   the activation value. The host may hold an earlier live value.
+    /// - `frames` is counted at the sample rate of the current activation. While the
+    ///   plugin is inactive the call has no lasting effect: the next activation
+    ///   reports the latency.
+    ///
+    /// `[non-realtime & thread-safe]`
+    fn request_latency_change(&self, frames: u32);
+
     /// Calls CLAP `host.request_process`. `[non-realtime & thread-safe]`
     fn request_process(&self);
 

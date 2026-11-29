@@ -1,14 +1,22 @@
 // Studio Pro 8.1.2 on Windows queries latency after switching to offline mode
 // and before reactivation, then renders without another query. Exercise that
 // sequence and latency changes with the WRAC Gain state and a VST3 SDK host.
+//
+// The optional second argument selects the host the wrapper sees. With
+// "fl-studio" a latency change while active is published without reactivation.
+// Any other host gets the CLAP restart, which is the path every host took before
+// live latency existed and must keep working.
 #include "public.sdk/source/vst/hosting/module.h"
 #include "public.sdk/source/vst/hosting/hostclasses.h"
 #include "public.sdk/source/common/memorystream.h"
 #include "pluginterfaces/base/funknownimpl.h"
+#include "pluginterfaces/base/ustring.h"
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
 #include "pluginterfaces/vst/vstspeaker.h"
+
+#include <windows.h>
 
 #include <cstdio>
 #include <stdexcept>
@@ -17,15 +25,31 @@
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 
+struct FlStudioHost : HostApplication
+{
+  tresult PLUGIN_API getName(String128 name) override
+  {
+    UString(name, 128).fromAscii("Fruity Wrapper");
+    return kResultOk;
+  }
+};
+
 struct Handler : U::Implements<U::Directly<IComponentHandler>>
 {
   int32 flags = 0;
+  // Set while the test wants the latency queried from inside the notification,
+  // as FL Studio does. Left null otherwise: a query while inactive changes what
+  // the wrapper reports on the next activation.
+  IAudioProcessor *processor = nullptr;
+  int64 latencyInNotification = -1;
   tresult PLUGIN_API beginEdit(ParamID) override { return kResultOk; }
   tresult PLUGIN_API performEdit(ParamID, ParamValue) override { return kResultOk; }
   tresult PLUGIN_API endEdit(ParamID) override { return kResultOk; }
   tresult PLUGIN_API restartComponent(int32 value) override
   {
     flags |= value;
+    if ((value & kLatencyChanged) && processor)
+      latencyInNotification = processor->getLatencySamples();
     return kResultOk;
   }
 };
@@ -43,15 +67,32 @@ static void setLatency(IComponent *component, uint32 frames)
   require(component->setState(&stream) == kResultOk, "state load failed");
 }
 
+static void waitForLatencyNotification(Handler &handler)
+{
+  // The wrapper delivers CLAP restart requests on its Windows message timer.
+  const auto deadline = GetTickCount64() + 2000;
+  while (!(handler.flags & kLatencyChanged) && GetTickCount64() < deadline)
+  {
+    MSG message{};
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+      DispatchMessageW(&message);
+    Sleep(1);
+  }
+  require(handler.flags & kLatencyChanged, "missing deferred latency notification");
+}
+
 int main(int argc, char **argv)
 {
   try
   {
-    require(argc == 2, "usage: vst3_latency_cache <WRAC Gain.vst3>");
+    require(argc == 2 || argc == 3, "usage: vst3_latency_cache <WRAC Gain.vst3> [fl-studio]");
+    const bool flStudio = argc == 3 && std::string(argv[2]) == "fl-studio";
+    require(argc == 2 || flStudio, "unknown host");
     std::string error;
     auto module = VST3::Hosting::Module::create(argv[1], error);
     if (!module) throw std::runtime_error(error);
-    auto host = owned(new HostApplication());
+    IPtr<HostApplication> host =
+        flStudio ? owned<HostApplication>(new FlStudioHost()) : owned(new HostApplication());
     auto handler = owned(new Handler());
     auto &factory = module->getFactory();
     factory.setHostContext(host);
@@ -99,6 +140,54 @@ int main(int argc, char **argv)
     setLatency(component, 0);
     require(component->setActive(true) == kResultOk, "zero-latency activation failed");
     require(processor->getLatencySamples() == 0, "zero-latency update failed");
+
+    if (flStudio)
+    {
+      // FL Studio queries the new latency from inside the kLatencyChanged
+      // notification and does not reactivate, so the value must already be in
+      // place when the notification goes out.
+      handler->processor = processor;
+      for (const auto frames : {64u, 0u, 64u})
+      {
+        handler->flags = 0;
+        handler->latencyInNotification = -1;
+        setLatency(component, frames);
+        waitForLatencyNotification(*handler);
+        require(!(handler->flags & kIoChanged), "live latency request also announced an I/O change");
+        require(handler->latencyInNotification == frames,
+                "live latency was not in place during the notification");
+        require(processor->getLatencySamples() == frames, "active latency was not updated");
+      }
+      handler->processor = nullptr;
+
+      // The host now holds the live 64 while the activation reported 0. Going back
+      // to 0 while inactive is no change from the plugin's point of view, so the
+      // wrapper has to tell the host. No latency query in between: it would make
+      // the wrapper notify for a different reason.
+      require(component->setActive(false) == kResultOk, "live-latency deactivation failed");
+      setLatency(component, 0);
+      handler->flags = 0;
+      require(component->setActive(true) == kResultOk, "live-latency reactivation failed");
+      require(handler->flags & kLatencyChanged, "host kept a stale live latency after reactivation");
+      require(processor->getLatencySamples() == 0, "reactivation did not restore the CLAP latency");
+    }
+    else
+    {
+      // Without live latency support the change is announced as a restart and the
+      // reported value stays fixed until the host reactivates.
+      handler->flags = 0;
+      setLatency(component, 64);
+      waitForLatencyNotification(*handler);
+      require(handler->flags & kIoChanged, "restart request did not announce an I/O change");
+      require(processor->getLatencySamples() == 0, "latency changed without reactivation");
+      require(component->setActive(false) == kResultOk, "restart deactivation failed");
+      require(component->setActive(true) == kResultOk, "restart activation failed");
+      require(processor->getLatencySamples() == 64, "restart did not update the latency");
+      require(component->setActive(false) == kResultOk, "restart cleanup deactivation failed");
+      setLatency(component, 0);
+      require(component->setActive(true) == kResultOk, "restart cleanup activation failed");
+    }
+
     require(component->setActive(false) == kResultOk, "final deactivation failed");
     require(processor->getLatencySamples() == 0, "zero latency was not cached");
 

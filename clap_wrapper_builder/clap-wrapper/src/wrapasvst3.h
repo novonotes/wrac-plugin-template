@@ -36,6 +36,7 @@
 
 #include "detail/os/osutil.h"
 #include "detail/vst3/plugview.h"
+#include "detail/vst3/live_latency.h"
 #include "detail/clap/automation.h"
 #include "detail/clap/preset_discovery.h"
 #include "detail/shared/fixedqueue.h"
@@ -334,6 +335,7 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   bool gui_request_hide() override;
 
   void latency_changed() override;
+  bool request_latency_change(uint32_t frames) override;
 
   void tail_changed() override;
 
@@ -473,6 +475,9 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   std::recursive_mutex _mainThreadLock;
   bool _missedLatencyRequest = false;
   uint32 _cachedLatencySamples = 0;
+  Clap::LiveLatency _liveLatency;
+  // Hands a pending live latency to the host. Called from onIdle().
+  void publishLiveLatency();
   Clap::MainThreadAttachment _mainThreadAttachment;
 
   std::thread::id _main_thread_id{};

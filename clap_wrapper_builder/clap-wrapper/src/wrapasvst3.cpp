@@ -206,6 +206,8 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
   {
     if (_active) return kResultFalse;
 
+    _liveLatency.activating();
+
     for (auto i = 0U; i < audioInputs.size(); ++i)
     {
       _plugin->setBusActivation(true, i, audioInputs[i]->isActive());
@@ -242,6 +244,8 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
       _missedLatencyRequest = false;
       latency_changed();
     }
+    // The host may still hold a latency published during the previous activation.
+    if (_liveLatency.activated(_cachedLatencySamples)) latency_changed();
 
     _os_attached.on();
   }
@@ -474,6 +478,7 @@ uint32 PLUGIN_API ClapAsVst3::getLatencySamples()
   }
 
   _missedLatencyRequest = false;
+  if (_liveLatency.published()) return _cachedLatencySamples;
   _cachedLatencySamples = _plugin->_ext._latency->get(_plugin->_plugin);
   return _cachedLatencySamples;
 }
@@ -1897,6 +1902,21 @@ void ClapAsVst3::latency_changed()
     this->componentHandler->restartComponent(Vst::RestartFlags::kLatencyChanged);
 }
 
+bool ClapAsVst3::request_latency_change(uint32_t frames)
+{
+  return _liveLatency.request(underlying_hostname, frames);
+}
+
+void ClapAsVst3::publishLiveLatency()
+{
+  const auto frames = _liveLatency.take(_active, _cachedLatencySamples);
+  if (!frames) return;
+  // FL Studio queries the latency from inside restartComponent, so the new value
+  // has to be in place before the notification goes out.
+  _cachedLatencySamples = *frames;
+  latency_changed();
+}
+
 void ClapAsVst3::tail_changed()
 {
   // TODO: this could also be kIoChanged, we have to check this
@@ -2182,6 +2202,8 @@ void ClapAsVst3::onIdle()
       componentHandler->restartComponent(Vst::RestartFlags::kIoChanged |
                                          Vst::RestartFlags::kLatencyChanged);
   }
+
+  publishLiveLatency();
 
   if (_wrappedview)
   {
