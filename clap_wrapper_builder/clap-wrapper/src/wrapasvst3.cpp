@@ -206,8 +206,7 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
   {
     if (_active) return kResultFalse;
 
-    // Activation takes its own latency from CLAP, including any sample-rate change.
-    _requestedLatency.exchange(noLatencyRequest);
+    _liveLatency.activating();
 
     for (auto i = 0U; i < audioInputs.size(); ++i)
     {
@@ -224,7 +223,6 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
     _gesturedparameters.reserve(8192);
 
     _active = true;
-    _liveLatencyReported = false;
     if (_plugin->_ext._latency)
       _cachedLatencySamples = _plugin->_ext._latency->get(_plugin->_plugin);
     _processAdapter = new Clap::ProcessAdapter();
@@ -478,8 +476,8 @@ uint32 PLUGIN_API ClapAsVst3::getLatencySamples()
   }
 
   _missedLatencyRequest = false;
-  if (!_liveLatencyReported)
-    _cachedLatencySamples = _plugin->_ext._latency->get(_plugin->_plugin);
+  if (_liveLatency.published()) return _cachedLatencySamples;
+  _cachedLatencySamples = _plugin->_ext._latency->get(_plugin->_plugin);
   return _cachedLatencySamples;
 }
 
@@ -1902,16 +1900,20 @@ void ClapAsVst3::latency_changed()
     this->componentHandler->restartComponent(Vst::RestartFlags::kLatencyChanged);
 }
 
-#if WIN
 bool ClapAsVst3::request_latency_change(uint32_t frames)
 {
-  // FL Studio reads the new delay on kLatencyChanged without cycling activation.
-  // An I/O restart can leave its input to this component silent during playback.
-  if (underlying_hostname != "Fruity Wrapper") return false;
-  _requestedLatency.store(frames);
-  return true;
+  return _liveLatency.request(underlying_hostname, frames);
 }
-#endif
+
+void ClapAsVst3::publishLiveLatency()
+{
+  const auto frames = _liveLatency.take(_active, _cachedLatencySamples);
+  if (!frames) return;
+  // FL Studio queries the latency from inside restartComponent, so the new value
+  // has to be in place before the notification goes out.
+  _cachedLatencySamples = *frames;
+  latency_changed();
+}
 
 void ClapAsVst3::tail_changed()
 {
@@ -2199,15 +2201,7 @@ void ClapAsVst3::onIdle()
                                          Vst::RestartFlags::kLatencyChanged);
   }
 
-  if (const auto frames = _requestedLatency.exchange(noLatencyRequest);
-      frames != noLatencyRequest && _active && frames != _cachedLatencySamples)
-  {
-    // FL Studio queries the latency from inside restartComponent. Publish the
-    // live value first and keep it available until the next CLAP activation.
-    _cachedLatencySamples = static_cast<uint32>(frames);
-    _liveLatencyReported = true;
-    latency_changed();
-  }
+  publishLiveLatency();
 
   if (_wrappedview)
   {
