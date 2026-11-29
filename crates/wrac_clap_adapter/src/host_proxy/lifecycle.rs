@@ -86,10 +86,11 @@ impl HostLifecycle for HostLifecycleProxy {
     }
 }
 
-// ABI shared with clapwrapper/wrac.h.
+// ABI shared with clapwrapper/wrac.h. The callback is optional like every CLAP host
+// callback: a null function pointer read as a plain `fn` would be undefined behavior.
 #[repr(C)]
 struct WracHostLatencyChange {
-    request: unsafe extern "C" fn(host: *const clap_host, frames: u32) -> bool,
+    request: Option<unsafe extern "C" fn(host: *const clap_host, frames: u32) -> bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -118,9 +119,10 @@ impl HostLifecycleCallbacks {
                 c"com.novonotes.wrac.host-latency-change/0".as_ptr(),
             )
             .cast::<WracHostLatencyChange>();
-            extension
-                .as_ref()
-                .is_some_and(|extension| (extension.request)(self.host, frames))
+            let Some(request) = extension.as_ref().and_then(|extension| extension.request) else {
+                return false;
+            };
+            request(self.host, frames)
         }
     }
 

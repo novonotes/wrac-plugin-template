@@ -244,6 +244,8 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
       _missedLatencyRequest = false;
       latency_changed();
     }
+    // The host may still hold a latency published during the previous activation.
+    if (_liveLatency.activated(_cachedLatencySamples)) latency_changed();
 
     _os_attached.on();
   }

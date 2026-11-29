@@ -39,13 +39,25 @@ class LiveLatency
   }
 
   // [main-thread] Call before CLAP activation. Activation reports its own latency,
-  // possibly at a new sample rate, so earlier requests and the published value no
-  // longer apply. A request that arrives during activation is kept: it may be newer
-  // than the value activation reports.
+  // possibly at a new sample rate, so earlier requests no longer apply. A request
+  // that arrives during activation is kept: it may be newer than the value
+  // activation reports.
   void activating()
   {
     _requested.store(noRequest);
-    _published = false;
+  }
+
+  // [main-thread] Call once activation has reported its latency. Returns true when
+  // the host must be notified of `reported`.
+  //
+  // A plug-in announces a latency change against the value of its previous
+  // activation. It therefore stays silent when a setting that was published live is
+  // changed back while inactive, although the host still compensates the live value.
+  bool activated(uint32_t reported)
+  {
+    const bool hostIsStale = _published && *_published != reported;
+    _published.reset();
+    return hostIsStale;
   }
 
   // [main-thread] Consumes the pending request and returns the latency to publish to
@@ -55,8 +67,8 @@ class LiveLatency
     const auto frames = _requested.exchange(noRequest);
     // While inactive nothing is published: the next activation reports the latency.
     if (frames == noRequest || !active || frames == current) return std::nullopt;
-    _published = true;
-    return static_cast<uint32_t>(frames);
+    _published = static_cast<uint32_t>(frames);
+    return _published;
   }
 
   // [main-thread] True while the host holds a value published since the last
@@ -64,7 +76,7 @@ class LiveLatency
   // so the wrapper must answer the host from its own copy.
   bool published() const
   {
-    return _published;
+    return _published.has_value();
   }
 
  private:
@@ -84,6 +96,7 @@ class LiveLatency
 
   static constexpr int64_t noRequest = -1;
   std::atomic<int64_t> _requested{noRequest};
-  bool _published = false;
+  // The value handed to the host since the last activation, if any.
+  std::optional<uint32_t> _published;
 };
 }  // namespace Clap
