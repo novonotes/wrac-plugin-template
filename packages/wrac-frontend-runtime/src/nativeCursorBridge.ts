@@ -40,9 +40,14 @@ export function installNativeCursorBridge({
     reason: string,
   ): void => {
     const hitElement = document.elementFromPoint(clientX, clientY);
-    const hitCursor = hitElement
-      ? window.getComputedStyle(hitElement).cursor
-      : "none";
+    if (!hitElement) {
+      // Points outside the viewport (the pointerout while leaving, or moves during
+      // a captured drag) have no CSS cursor. Mapping them to "none" would hide the
+      // process-wide native cursor outside the editor, so keep the current one and
+      // let the mouseleave/blur reset decide.
+      return;
+    }
+    const hitCursor = window.getComputedStyle(hitElement).cursor;
     if (hitCursor === lastCssCursor) {
       return;
     }
