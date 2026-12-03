@@ -119,7 +119,7 @@ fn requests_resize_when_scale_changes_after_the_host_reads_the_initial_size() {
     layout.set_scale_before_attach(1.5);
     // The VST3 wrapper passes the old rectangle through adjust_size(), which can
     // grow the child to the new minimum independently of the real parent frame.
-    layout.store_accepted_size(layout.clamp_host_size(attached_parent));
+    layout.store_accepted_size(layout.clamp_host_size(attached_parent, None));
 
     assert!(
         layout
@@ -155,6 +155,11 @@ fn requests_preferred_size_when_dpi_decrease_shrinks_only_the_native_frame() {
     let layout = min_width_layout(GuiDpiPolicy::Windows);
     layout.set_scale_before_attach(2.0);
     layout.set_scale_while_attached(1.0);
+    assert!(
+        layout
+            .host_size_for_shrunk_parent(layout.accepted_size(), 1.0)
+            .is_none()
+    );
 
     // Windows can resize the host HWND without the host forwarding an onSize call.
     let native_frame = GuiSize {
@@ -172,20 +177,104 @@ fn requests_preferred_size_when_dpi_decrease_shrinks_only_the_native_frame() {
 }
 
 #[test]
-fn keeps_logical_preference_if_host_rejects_resize_after_native_frame_shrinks() {
+fn keeps_host_size_if_host_rejects_resize_after_native_frame_shrinks() {
     let layout = min_width_layout(GuiDpiPolicy::Windows);
     layout.set_scale_before_attach(2.0);
+    let accepted = layout.accepted_size();
     layout.set_scale_while_attached(1.0);
-    layout.store_native_frame_size(GuiSize {
+    let smaller_frame = GuiSize {
         width: 632,
         height: 356,
-    });
-    layout.set_scale_while_attached(2.0);
-
-    let size = layout
-        .host_size_to_unclip_at_active_scale(layout.accepted_size())
+    };
+    let preferred = layout
+        .host_size_for_shrunk_parent(smaller_frame, 1.0)
         .unwrap();
-    assert_eq!((size.width, size.height), (1280, 720));
+    let result = layout.request_host_resize(preferred, |_| panic!("host rejected resize"));
+    assert!(result.is_err());
+    let after = layout.accepted_size();
+    assert_eq!(
+        (after.width, after.height),
+        (accepted.width, accepted.height)
+    );
+}
+
+#[test]
+fn reconciles_preferred_size_at_parent_dpi_on_first_attach_and_reopen() {
+    let layout = test_layout(GuiDpiPolicy::Windows);
+    let initial = layout.accepted_size();
+    layout.set_scale_while_attached(1.25);
+    // This default is above the minimum, so a clipping-only check would skip the resize.
+    assert!(
+        layout
+            .host_size_to_unclip_at_active_scale(initial)
+            .is_none()
+    );
+    let preferred = layout
+        .host_size_for_parent_dpi(Some(initial), 1.25)
+        .unwrap();
+    assert_eq!((preferred.width, preferred.height), (750, 500));
+    layout.store_accepted_size(preferred);
+    layout.prepare_for_new_session();
+    assert!(
+        layout
+            .host_size_for_parent_dpi(Some(preferred), 1.25)
+            .is_none()
+    );
+
+    layout.set_scale_while_attached(1.0);
+    let preferred = layout
+        .host_size_for_parent_dpi(Some(preferred), 1.0)
+        .unwrap();
+    assert_eq!((preferred.width, preferred.height), (600, 400));
+}
+
+#[test]
+fn accepts_host_resize_at_new_parent_dpi_before_the_poll() {
+    let layout = min_width_layout(GuiDpiPolicy::Windows);
+    let size_at_100 = layout.accepted_size();
+    layout.set_scale_before_attach(2.0);
+
+    // VST3 calls adjust_size before set_size. Use the parent DPI even if the active
+    // scale has yet to be refreshed by set_size or by the polling callback.
+    let adjusted = layout.clamp_host_size(size_at_100, Some(1.0));
+    assert_eq!((adjusted.width, adjusted.height), (640, 360));
+    layout.set_scale_while_attached(1.0);
+    let accepted = layout.clamp_host_size(adjusted, None);
+    layout.store_accepted_size(accepted);
+    assert!(
+        layout
+            .host_size_for_parent_dpi(Some(accepted), 1.0)
+            .is_none()
+    );
+    layout.prepare_for_new_session();
+    let reopened = layout.accepted_size();
+    assert_eq!((reopened.width, reopened.height), (640, 360));
+}
+
+#[test]
+fn preserves_logical_preference_when_host_truncates_the_scaled_size() {
+    let layout = test_layout(GuiDpiPolicy::Windows);
+    layout.store_accepted_size(GuiSize {
+        width: 603,
+        height: 403,
+    });
+    layout.set_scale_while_attached(1.25);
+    layout.store_accepted_size(GuiSize {
+        width: 753,
+        height: 503,
+    });
+
+    layout.set_scale_while_attached(1.0);
+    let preferred = layout.host_size_for_parent_dpi(None, 1.0).unwrap();
+    assert_eq!((preferred.width, preferred.height), (603, 403));
+}
+
+#[test]
+fn explicit_one_hundred_percent_disables_parent_dpi_fallback() {
+    let window = StoredParentWindow::Win32 { hwnd: 1 };
+    let parent = GuiParent::WindowsVst3(window);
+    assert_eq!(parent.fallback_window(None), Some(window));
+    assert_eq!(parent.fallback_window(Some(1.0)), None);
 }
 
 #[test]
@@ -270,10 +359,13 @@ fn scales_preferred_size_and_limits_on_windows() {
     let size = layout.accepted_size();
     assert_eq!((size.width, size.height), (750, 500));
 
-    let minimum = layout.clamp_host_size(GuiSize {
-        width: 300,
-        height: 200,
-    });
+    let minimum = layout.clamp_host_size(
+        GuiSize {
+            width: 300,
+            height: 200,
+        },
+        None,
+    );
     assert_eq!((minimum.width, minimum.height), (375, 250));
 
     layout.store_accepted_size(GuiSize {
@@ -294,10 +386,13 @@ fn keeps_macos_and_linux_host_sizes_and_limits_unchanged_across_scale() {
         let size = layout.accepted_size();
         assert_eq!((size.width, size.height), (600, 400));
 
-        let clamped = layout.clamp_host_size(GuiSize {
-            width: 200,
-            height: 700,
-        });
+        let clamped = layout.clamp_host_size(
+            GuiSize {
+                width: 200,
+                height: 700,
+            },
+            None,
+        );
         assert_eq!((clamped.width, clamped.height), (300, 600));
     }
 }
@@ -362,7 +457,7 @@ fn keeps_attached_frame_unclipped_and_reopen_accurate_after_late_scale_increase(
     // Simulate an attached session whose host updates scale to 125% without enlarging the
     // 320x380 parent frame.
     controller.runtime.lock().session.as_mut().unwrap().parent =
-        Some(StoredParentWindow::Win32 { hwnd: 1 });
+        Some(GuiParent::Host(StoredParentWindow::Win32 { hwnd: 1 }));
     controller.set_scale(1.25).unwrap();
 
     // Neither adjust_size nor set_size may push the child WebView above the 320x380 host
@@ -414,7 +509,7 @@ fn preserves_logical_baseline_when_attached_host_echoes_unscaled_frame() {
 
     controller.create(config).unwrap();
     controller.runtime.lock().session.as_mut().unwrap().parent =
-        Some(StoredParentWindow::Win32 { hwnd: 1 });
+        Some(GuiParent::Host(StoredParentWindow::Win32 { hwnd: 1 }));
     controller.set_scale(1.25).unwrap();
     controller
         .set_size(GuiSize {
@@ -452,7 +547,7 @@ fn allows_attached_fixed_size_frame_to_grow_when_host_scales_parent() {
 
     controller.create(config).unwrap();
     controller.runtime.lock().session.as_mut().unwrap().parent =
-        Some(StoredParentWindow::Win32 { hwnd: 1 });
+        Some(GuiParent::Host(StoredParentWindow::Win32 { hwnd: 1 }));
     controller.set_scale(1.25).unwrap();
 
     // If the host does resize its parent to 125% (400x475), the controller must accept it

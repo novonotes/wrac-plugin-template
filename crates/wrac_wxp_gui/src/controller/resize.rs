@@ -128,6 +128,25 @@ impl HostGuiLayout {
         .then(|| self.preferred_size_at_active_scale(&state))
     }
 
+    /// For a DPI inferred from the parent, renegotiate the logical preference even when the
+    /// old frame is above the minimum. Either side may still have the size negotiated at the
+    /// previous DPI after initial attachment, reopening, or a live DPI change.
+    pub(super) fn host_size_for_parent_dpi(
+        &self,
+        frame: Option<GuiSize>,
+        scale: f64,
+    ) -> Option<GuiSize> {
+        let state = self.state.lock();
+        if state.scale != scale || !self.dpi_policy.scales_layout_with_host_dpi() {
+            return None;
+        }
+        let preferred = self.preferred_size_at_active_scale(&state);
+        let accepted = self.accepted_size();
+        (!sizes_within_rounding(accepted, preferred)
+            || frame.is_some_and(|frame| !sizes_within_rounding(frame, preferred)))
+        .then_some(preferred)
+    }
+
     /// Returns the host size to request when the observed frame is below the logical minimum
     /// at the active scale, or `None` when the frame fits.
     ///
@@ -201,13 +220,16 @@ impl HostGuiLayout {
     /// bound uses `negotiated_scale.max(scale)` so late scale updates on an unresized parent
     /// frame do not clip the child WebView, while hosts that enlarge their frame to the new
     /// scale are accepted up to the scaled maximum.
-    pub(super) fn clamp_host_size(&self, size: GuiSize) -> GuiSize {
+    pub(super) fn clamp_host_size(&self, size: GuiSize, inferred_scale: Option<f64>) -> GuiSize {
         if !self.dpi_policy.scales_layout_with_host_dpi() {
             return clamp_size_with_limits(size, self.limits);
         }
         let (scale, negotiated_scale) = {
             let state = self.state.lock();
-            (state.scale, state.negotiated_scale)
+            (
+                inferred_scale.unwrap_or(state.scale),
+                state.negotiated_scale,
+            )
         };
         let limits = GuiSizeLimits {
             min: self.scale_layout_size(self.limits.min, negotiated_scale.min(scale)),
@@ -264,8 +286,15 @@ impl HostGuiLayout {
         if size_changed && self.dpi_policy.scales_layout_with_host_dpi() {
             let mut state = self.state.lock();
             let scale = state.scale;
-            let dpi = DpiConverter::with_policy(scale, self.dpi_policy);
-            state.preferred_logical_size = dpi.gui_size_to_logical(size);
+            // During a DPI transition, a host that confirms the scaled preference can
+            // round differently. Retain the logical baseline so monitor moves do not
+            // accumulate rounding error or change the size at the original DPI.
+            let confirms_scaled_preference = state.negotiated_scale != scale
+                && sizes_within_rounding(size, self.preferred_size_at_active_scale(&state));
+            if !confirms_scaled_preference {
+                let dpi = DpiConverter::with_policy(scale, self.dpi_policy);
+                state.preferred_logical_size = dpi.gui_size_to_logical(size);
+            }
             // Once the host actually delivers a frame at least as large as the new scale's
             // minimum, promote `negotiated_scale` so subsequent resizes enforce the scaled
             // minimum as well.
@@ -274,13 +303,6 @@ impl HostGuiLayout {
                 state.negotiated_scale = scale;
             }
         }
-        self.accepted_size.store(size);
-        self.accepted_size_revision.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The native frame can impose a smaller size even when the host rejects a resize.
-    /// Record those bounds without losing the logical preference for a future DPI change.
-    pub(super) fn store_native_frame_size(&self, size: GuiSize) {
         self.accepted_size.store(size);
         self.accepted_size_revision.fetch_add(1, Ordering::Relaxed);
     }
@@ -296,6 +318,10 @@ impl HostGuiLayout {
     pub(super) fn resize_hints(&self) -> GuiResizeHints {
         self.resize_policy.resize_hints()
     }
+}
+
+fn sizes_within_rounding(a: GuiSize, b: GuiSize) -> bool {
+    a.width.abs_diff(b.width) <= 1 && a.height.abs_diff(b.height) <= 1
 }
 
 impl WxpGuiResizeHandle {
