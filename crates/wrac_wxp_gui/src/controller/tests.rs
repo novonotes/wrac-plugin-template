@@ -29,22 +29,22 @@ fn test_layout(dpi_policy: GuiDpiPolicy) -> HostGuiLayout {
     )
 }
 
-// Mirrors an editor whose default width equals its minimum width, so a frame negotiated at
+// Models an editor whose default width equals its minimum width, so a frame negotiated at
 // 100% falls below the minimum as soon as the scale increases.
 fn min_width_layout(dpi_policy: GuiDpiPolicy) -> HostGuiLayout {
     HostGuiLayout::with_dpi_policy(
         GuiSize {
-            width: 960,
-            height: 480,
+            width: 640,
+            height: 360,
         },
         GuiSizeLimits {
             min: GuiSize {
-                width: 960,
-                height: 400,
+                width: 640,
+                height: 320,
             },
             max: GuiSize {
-                width: 2760,
-                height: 1260,
+                width: 1600,
+                height: 1000,
             },
         },
         GuiResizePolicy::RESIZABLE,
@@ -98,18 +98,18 @@ fn test_controller(
 #[test]
 fn requests_scaled_size_when_attached_frame_falls_below_minimum() {
     // Ableton Live with Auto-Scale off: get_size, set_parent and set_size happen at 100%,
-    // then set_scale(1.25) arrives while the 960x480 frame is attached.
+    // then set_scale(1.25) arrives while the unscaled frame is attached.
     let layout = min_width_layout(GuiDpiPolicy::Windows);
     layout.store_accepted_size(GuiSize {
-        width: 960,
-        height: 480,
+        width: 640,
+        height: 360,
     });
     layout.set_scale_while_attached(1.25);
 
     let size = layout
         .host_size_to_unclip_at_active_scale(layout.accepted_size())
         .unwrap();
-    assert_eq!((size.width, size.height), (1200, 600));
+    assert_eq!((size.width, size.height), (800, 450));
 }
 
 #[test]
@@ -129,7 +129,7 @@ fn requests_resize_when_scale_changes_after_the_host_reads_the_initial_size() {
     let size = layout
         .host_size_to_unclip_at_active_scale(attached_parent)
         .unwrap();
-    assert_eq!((size.width, size.height), (1440, 600));
+    assert_eq!((size.width, size.height), (960, 480));
 }
 
 #[test]
@@ -138,8 +138,8 @@ fn leaves_frame_alone_when_host_resized_before_reporting_scale() {
     // change) must not be asked to scale the already scaled frame a second time.
     let layout = min_width_layout(GuiDpiPolicy::Windows);
     layout.store_accepted_size(GuiSize {
-        width: 1200,
-        height: 600,
+        width: 800,
+        height: 450,
     });
     layout.set_scale_while_attached(1.25);
 
@@ -158,13 +158,13 @@ fn requests_preferred_size_when_dpi_decrease_shrinks_only_the_native_frame() {
 
     // Windows can resize the host HWND without the host forwarding an onSize call.
     let native_frame = GuiSize {
-        width: 954,
-        height: 477,
+        width: 632,
+        height: 356,
     };
     let preferred = layout
         .host_size_for_shrunk_parent(native_frame, 1.0)
         .unwrap();
-    assert_eq!((preferred.width, preferred.height), (960, 480));
+    assert_eq!((preferred.width, preferred.height), (640, 360));
 
     // A host-applied size should end the resize negotiation.
     layout.store_accepted_size(preferred);
@@ -177,34 +177,34 @@ fn keeps_logical_preference_if_host_rejects_resize_after_native_frame_shrinks() 
     layout.set_scale_before_attach(2.0);
     layout.set_scale_while_attached(1.0);
     layout.store_native_frame_size(GuiSize {
-        width: 954,
-        height: 477,
+        width: 632,
+        height: 356,
     });
     layout.set_scale_while_attached(2.0);
 
     let size = layout
         .host_size_to_unclip_at_active_scale(layout.accepted_size())
         .unwrap();
-    assert_eq!((size.width, size.height), (1920, 960));
+    assert_eq!((size.width, size.height), (1280, 720));
 }
 
 #[test]
 fn tolerates_host_truncating_the_scaled_frame_before_reporting_scale() {
-    // 961 * 1.5 = 1441.5. The clamp rounds the minimum to 1442, but a host that truncates
-    // sends 1441 before set_scale; that frame already fits and must not be scaled again.
+    // 641 * 1.5 = 961.5. The clamp rounds the minimum to 962, but a host that truncates
+    // sends 961 before set_scale; that frame already fits and must not be scaled again.
     let layout = HostGuiLayout::with_dpi_policy(
         GuiSize {
-            width: 961,
-            height: 480,
+            width: 641,
+            height: 360,
         },
         GuiSizeLimits {
             min: GuiSize {
-                width: 961,
-                height: 400,
+                width: 641,
+                height: 320,
             },
             max: GuiSize {
-                width: 2760,
-                height: 1260,
+                width: 1600,
+                height: 1000,
             },
         },
         GuiResizePolicy::RESIZABLE,
@@ -212,8 +212,8 @@ fn tolerates_host_truncating_the_scaled_frame_before_reporting_scale() {
         Arc::new(UnusedHostGui),
     );
     layout.store_accepted_size(GuiSize {
-        width: 1441,
-        height: 720,
+        width: 961,
+        height: 540,
     });
     layout.set_scale_while_attached(1.5);
 
