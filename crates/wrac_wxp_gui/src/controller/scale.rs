@@ -1,11 +1,8 @@
 use crate::window::StoredParentWindow;
 
 /// Queries the native parent window's effective DPI scale on Windows.
-///
-/// Some Windows hosts (notably Cubase 10 VST3) report integer scale factors even on
-/// fractional-DPI monitors, so the controller falls back to inspecting the parent HWND.
 #[cfg(windows)]
-pub(super) fn corrected_scale_for_parent(parent: Option<StoredParentWindow>) -> Option<f64> {
+pub(super) fn native_scale_for_parent(parent: StoredParentWindow) -> Option<f64> {
     use std::sync::OnceLock;
 
     use windows_sys::Win32::Foundation::HWND;
@@ -18,7 +15,7 @@ pub(super) fn corrected_scale_for_parent(parent: Option<StoredParentWindow>) -> 
     type GetDpiForMonitorFn =
         unsafe extern "system" fn(HMONITOR, MONITOR_DPI_TYPE, *mut u32, *mut u32) -> i32;
 
-    let hwnd = parent?.win32_hwnd()? as HWND;
+    let hwnd = parent.win32_hwnd()? as HWND;
     if hwnd.is_null() {
         return None;
     }
@@ -75,6 +72,6 @@ where
 }
 
 #[cfg(not(windows))]
-pub(super) fn corrected_scale_for_parent(_parent: Option<StoredParentWindow>) -> Option<f64> {
+pub(super) fn native_scale_for_parent(_parent: StoredParentWindow) -> Option<f64> {
     None
 }

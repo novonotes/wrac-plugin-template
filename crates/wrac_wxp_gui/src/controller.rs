@@ -21,7 +21,7 @@ mod scale;
 use self::defaults::{default_gui_api, default_gui_configuration};
 use self::resize::HostGuiLayout;
 pub use self::resize::WxpGuiResizeHandle;
-use self::scale::corrected_scale_for_parent;
+use self::scale::native_scale_for_parent;
 
 /// Minimum and maximum editor bounds.
 ///
@@ -51,6 +51,10 @@ pub struct WxpGuiController {
 
 struct GuiRuntimeState {
     session: Option<GuiSession>,
+    // The host can report a scale before attachment and keep it across editor reopens.
+    // Keep the report separate from the applied layout scale so an explicit 100%
+    // still takes precedence over the parent DPI fallback.
+    reported_scale: Option<f64>,
     // Rapid open/close of the editor sends create/set_parent/show/destroy in quick
     // succession. WebView creation is posted to the GUI run loop, so the callback arrives
     // after the originating CLAP call returns. The generation counter lets a delayed
@@ -112,6 +116,7 @@ impl WxpGuiController {
             layout: resize_handle.layout.clone(),
             runtime: Arc::new(Mutex::new(GuiRuntimeState {
                 session: None,
+                reported_scale: None,
                 generation: 0,
                 last_runtime_destroyed_at: None,
                 is_creating_runtime: false,
@@ -157,7 +162,7 @@ impl WxpGuiController {
         // Cubase 10 on Windows has been observed to report integer VST3 scale factors
         // even when the editor is hosted on a fractional-DPI monitor. The host parent
         // HWND is the closest source of truth for the actual size conversion.
-        let corrected = corrected_scale_for_parent(parent).unwrap_or(scale);
+        let corrected = parent.and_then(native_scale_for_parent).unwrap_or(scale);
         if (corrected - scale).abs() > f64::EPSILON {
             log::info!(
                 "wxp controller: corrected Cubase VST3 host scale from {scale} to {corrected}"
@@ -757,7 +762,8 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
             return Err(PluginError::Message("invalid GUI scale".into()));
         }
         let (handle, scale, attached_generation) = {
-            let state = self.runtime.lock();
+            let mut state = self.runtime.lock();
+            state.reported_scale = Some(scale);
             let session = state.session.as_ref();
             let parent = session.and_then(|session| session.parent);
             let scale = self.correct_host_scale(scale, parent);
@@ -825,6 +831,9 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
     fn set_parent(&self, window: HostWindow) -> PluginResult<()> {
         log::debug!("wxp controller: set_parent called");
         let parent = StoredParentWindow::from_host_window(window);
+        let windows_vst3_parent = (cfg!(windows)
+            && self.host_context.plugin_format == PluginFormat::Vst3)
+            .then_some(parent);
         let (generation, needs_parent_lease) = {
             let state = self.runtime.lock();
             let session = state.session.as_ref().ok_or(PluginError::InvalidState)?;
@@ -875,6 +884,7 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
             }
         }
         let mut state = self.runtime.lock();
+        let reported_scale = state.reported_scale;
         let session = state.session.as_mut().ok_or(PluginError::InvalidState)?;
         if session.generation != generation {
             drop(state);
@@ -882,11 +892,16 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
             return Err(PluginError::InvalidState);
         }
         session.parent = Some(parent);
-        // If `set_scale` arrived before `set_parent`, Cubase VST3 scale correction must
-        // wait until the native parent window is known. Update the shared layout scale
-        // without rescaling the already-created host frame.
-        let corrected_scale = self.correct_host_scale(self.layout.scale(), Some(parent));
-        self.layout.set_scale_while_attached(corrected_scale);
+        // Some VST3 hosts never call setContentScaleFactor. The parent HWND's effective
+        // DPI is then the best available scale for the embedded WebView. Any host report
+        // takes precedence, subject to the existing Cubase correction once the HWND is known.
+        let scale = match reported_scale {
+            Some(scale) => self.correct_host_scale(scale, Some(parent)),
+            None => windows_vst3_parent
+                .and_then(native_scale_for_parent)
+                .unwrap_or_else(|| self.layout.scale()),
+        };
+        self.layout.set_scale_while_attached(scale);
         if let Some(parent_lease) = parent_lease {
             session.parent_lease = Some(parent_lease);
         }
@@ -895,12 +910,9 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
         // creation outside the host lifecycle callback avoids create/destroy re-entry.
         // On failure, leave the session without a runtime and let a subsequent
         // show/set_parent reschedule it.
-        let parent_to_measure = (cfg!(windows)
-            && self.host_context.plugin_format == PluginFormat::Vst3)
-            .then_some(parent);
         // Let the initial resize complete before creating the WebView so a stale frame is
         // less likely to be visible even briefly.
-        self.post_resize_if_clipped_at_active_scale(generation, parent_to_measure);
+        self.post_resize_if_clipped_at_active_scale(generation, windows_vst3_parent);
         self.schedule_runtime_creation(generation)?;
         log::debug!("wxp controller: set_parent completed");
         Ok(())
