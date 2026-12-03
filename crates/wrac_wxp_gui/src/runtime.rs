@@ -107,7 +107,7 @@ where
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct GuiRuntimeHandle {
     id: u64,
 }

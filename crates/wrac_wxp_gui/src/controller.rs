@@ -21,7 +21,7 @@ mod scale;
 use self::defaults::{default_gui_api, default_gui_configuration};
 use self::resize::HostGuiLayout;
 pub use self::resize::WxpGuiResizeHandle;
-use self::scale::native_scale_for_parent;
+use self::scale::{native_scale_for_parent, post_attached_scale_sync, schedule_parent_scale_poll};
 
 /// Minimum and maximum editor bounds.
 ///
@@ -51,6 +51,7 @@ pub struct WxpGuiController {
 
 struct GuiRuntimeState {
     session: Option<GuiSession>,
+    plugin_format: PluginFormat,
     // The host can report a scale before attachment and keep it across editor reopens.
     // Keep the report separate from the applied layout scale so an explicit 100%
     // still takes precedence over the parent DPI fallback.
@@ -116,6 +117,7 @@ impl WxpGuiController {
             layout: resize_handle.layout.clone(),
             runtime: Arc::new(Mutex::new(GuiRuntimeState {
                 session: None,
+                plugin_format: host_context.plugin_format,
                 reported_scale: None,
                 generation: 0,
                 last_runtime_destroyed_at: None,
@@ -169,80 +171,6 @@ impl WxpGuiController {
             );
         }
         corrected
-    }
-
-    /// Asks the host to enlarge an attached frame that would clip at the active scale.
-    ///
-    /// Some hosts report the scale only after `get_size` and `set_parent` (Ableton Live
-    /// with Auto-Scale off sends `set_scale` last), so the frame keeps the size negotiated
-    /// at the previous scale and falls below the logical minimum. A scale report between
-    /// `getSize` and `attached` can also scale the layout while the VST3 host keeps its old
-    /// frame; measure that parent after attachment to catch the discrepancy.
-    ///
-    /// The request is posted to the run loop instead of being sent from the GUI callback:
-    /// the CLAP adapter guards `set_scale`, `set_parent` and `set_size` with one mutation
-    /// guard, so a host answering `request_resize` with a synchronous `set_size` would be
-    /// rejected while the callback is still running. The VST3 wrapper also applies the
-    /// `getSize` rectangle in `attached()` after `set_parent`, which would overwrite a
-    /// request made before `attached()` returns.
-    fn post_resize_if_clipped_at_active_scale(
-        &self,
-        generation: u64,
-        parent_to_measure: Option<StoredParentWindow>,
-    ) {
-        if parent_to_measure.is_none()
-            && self
-                .layout
-                .host_size_to_unclip_at_active_scale(self.layout.accepted_size())
-                .is_none()
-        {
-            return;
-        }
-        let layout = self.layout.clone();
-        let runtime = self.runtime.clone();
-        let post_result = RunLoop::post(move |_| {
-            if matches!(
-                attached_session(&runtime, generation, parent_to_measure),
-                AttachedSession::Gone
-            ) {
-                return;
-            }
-            // Both the parent and the child layout must fit. If the native size is unavailable,
-            // the host callback size is the best evidence we have.
-            let accepted = layout.accepted_size();
-            let frame = parent_to_measure
-                .and_then(StoredParentWindow::win32_client_size)
-                .map_or(accepted, |parent| GuiSize {
-                    width: parent.width.min(accepted.width),
-                    height: parent.height.min(accepted.height),
-                });
-            let Some(size) = layout.host_size_to_unclip_at_active_scale(frame) else {
-                return;
-            };
-            log::debug!(
-                "wxp controller: requesting host resize for attached scale: frame={}x{}, requested={}x{}",
-                frame.width,
-                frame.height,
-                size.width,
-                size.height
-            );
-            let result = layout.request_host_resize(size, |size| {
-                // Look the session up again: the host may destroy or recreate the editor while
-                // `request_resize()` runs, and a stale session must not record its size.
-                match attached_session(&runtime, generation, parent_to_measure) {
-                    AttachedSession::Gone => Err(PluginError::InvalidState),
-                    AttachedSession::Runtime(handle) => handle.set_size(size),
-                    // The runtime reads the accepted size when its pending creation runs.
-                    AttachedSession::RuntimePending => Ok(()),
-                }
-            });
-            if let Err(error) = result {
-                log::debug!("wxp controller: attached scale resize was not applied: {error:?}");
-            }
-        });
-        if post_result.is_err() {
-            log::warn!("wxp controller: attached scale resize could not be posted");
-        }
     }
 
     fn note_runtime_destroyed(&self) {
@@ -398,6 +326,9 @@ fn schedule_runtime_creation(
         }
 
         let mut state = runtime_for_callback.lock();
+        let observe_parent_scale = cfg!(windows)
+            && state.plugin_format == PluginFormat::Vst3
+            && state.reported_scale.is_none();
         let Some(session) = state.session.as_mut() else {
             drop(state);
             handle.destroy();
@@ -420,7 +351,7 @@ fn schedule_runtime_creation(
             );
             return;
         }
-        if let Some(old_handle) = session.handle.replace(handle) {
+        if let Some(old_handle) = session.handle.replace(handle.clone()) {
             log::debug!(
                 "wxp controller: destroying previous runtime before replacing handle: generation={generation}"
             );
@@ -442,6 +373,15 @@ fn schedule_runtime_creation(
         }
         log::debug!("wxp controller: posted runtime creation completed: generation={generation}");
         drop(state);
+        if observe_parent_scale {
+            schedule_parent_scale_poll(
+                run_loop,
+                Arc::downgrade(&runtime_for_callback),
+                layout_for_callback.clone(),
+                parent,
+                handle,
+            );
+        }
         schedule_pending_runtime_creation(
             factory_for_callback,
             runtime_for_callback,
@@ -457,34 +397,6 @@ fn schedule_runtime_creation(
 }
 
 /// State of the attached session a deferred task was scheduled for.
-enum AttachedSession {
-    /// The session was destroyed, replaced by a newer generation, or never got a parent.
-    Gone,
-    /// The parent is attached but the runtime is still being created.
-    RuntimePending,
-    Runtime(GuiRuntimeHandle),
-}
-
-fn attached_session(
-    runtime: &Mutex<GuiRuntimeState>,
-    generation: u64,
-    expected_parent: Option<StoredParentWindow>,
-) -> AttachedSession {
-    let state = runtime.lock();
-    let Some(session) = state.session.as_ref().filter(|session| {
-        session.generation == generation
-            && session
-                .parent
-                .is_some_and(|parent| expected_parent.is_none_or(|expected| expected == parent))
-    }) else {
-        return AttachedSession::Gone;
-    };
-    match session.handle.clone() {
-        Some(handle) => AttachedSession::Runtime(handle),
-        None => AttachedSession::RuntimePending,
-    }
-}
-
 fn clear_runtime_creation_after_post_failure(runtime: &Mutex<GuiRuntimeState>, generation: u64) {
     let mut state = runtime.lock();
     if state.creating_generation != Some(generation) {
@@ -761,7 +673,7 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
         if !scale.is_finite() || scale <= 0.0 {
             return Err(PluginError::Message("invalid GUI scale".into()));
         }
-        let (handle, scale, attached_generation) = {
+        let (handle, scale, attached) = {
             let mut state = self.runtime.lock();
             state.reported_scale = Some(scale);
             let session = state.session.as_ref();
@@ -770,22 +682,32 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
             // The host can query get_size before it creates the parent. Scale the
             // suggested size then. An attached host's frame stays governed by set_size;
             // only a frame that would clip at the new scale gets a resize request below.
-            if parent.is_none() {
-                self.layout.set_scale_before_attach(scale);
+            let attached = if let Some(parent) = parent {
+                let previous = self.layout.set_scale_while_attached(scale);
+                let parent_to_measure = (cfg!(windows)
+                    && self.host_context.plugin_format == PluginFormat::Vst3)
+                    .then_some(parent);
+                session
+                    .filter(|_| previous != scale)
+                    .map(|session| (session.generation, parent_to_measure, previous))
             } else {
-                self.layout.set_scale_while_attached(scale);
-            }
+                self.layout.set_scale_before_attach(scale);
+                None
+            };
             let handle = session.and_then(|session| session.handle.clone());
-            let attached_generation = session
-                .filter(|session| session.parent.is_some())
-                .map(|session| session.generation);
-            (handle, scale, attached_generation)
+            (handle, scale, attached)
         };
         if let Some(handle) = handle {
             handle.set_scale(scale)?;
         }
-        if let Some(generation) = attached_generation {
-            self.post_resize_if_clipped_at_active_scale(generation, None);
+        if let Some((generation, parent_to_measure, previous)) = attached {
+            post_attached_scale_sync(
+                &self.runtime,
+                &self.layout,
+                generation,
+                parent_to_measure,
+                (scale < previous).then_some(scale),
+            );
         }
         log::debug!("wxp controller: set_scale completed");
         Ok(())
@@ -912,7 +834,13 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
         // show/set_parent reschedule it.
         // Let the initial resize complete before creating the WebView so a stale frame is
         // less likely to be visible even briefly.
-        self.post_resize_if_clipped_at_active_scale(generation, windows_vst3_parent);
+        post_attached_scale_sync(
+            &self.runtime,
+            &self.layout,
+            generation,
+            windows_vst3_parent,
+            None,
+        );
         self.schedule_runtime_creation(generation)?;
         log::debug!("wxp controller: set_parent completed");
         Ok(())

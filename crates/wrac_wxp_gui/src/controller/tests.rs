@@ -151,6 +151,44 @@ fn leaves_frame_alone_when_host_resized_before_reporting_scale() {
 }
 
 #[test]
+fn requests_preferred_size_when_dpi_decrease_shrinks_only_the_native_frame() {
+    let layout = min_width_layout(GuiDpiPolicy::Windows);
+    layout.set_scale_before_attach(2.0);
+    layout.set_scale_while_attached(1.0);
+
+    // Windows can resize the host HWND without the host forwarding an onSize call.
+    let native_frame = GuiSize {
+        width: 954,
+        height: 477,
+    };
+    let preferred = layout
+        .host_size_for_shrunk_parent(native_frame, 1.0)
+        .unwrap();
+    assert_eq!((preferred.width, preferred.height), (960, 480));
+
+    // A host-applied size should end the resize negotiation.
+    layout.store_accepted_size(preferred);
+    assert!(layout.host_size_for_shrunk_parent(preferred, 1.0).is_none());
+}
+
+#[test]
+fn keeps_logical_preference_if_host_rejects_resize_after_native_frame_shrinks() {
+    let layout = min_width_layout(GuiDpiPolicy::Windows);
+    layout.set_scale_before_attach(2.0);
+    layout.set_scale_while_attached(1.0);
+    layout.store_native_frame_size(GuiSize {
+        width: 954,
+        height: 477,
+    });
+    layout.set_scale_while_attached(2.0);
+
+    let size = layout
+        .host_size_to_unclip_at_active_scale(layout.accepted_size())
+        .unwrap();
+    assert_eq!((size.width, size.height), (1920, 960));
+}
+
+#[test]
 fn tolerates_host_truncating_the_scaled_frame_before_reporting_scale() {
     // 961 * 1.5 = 1441.5. The clamp rounds the minimum to 1442, but a host that truncates
     // sends 1441 before set_scale; that frame already fits and must not be scaled again.

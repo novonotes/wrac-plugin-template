@@ -99,15 +99,33 @@ impl HostGuiLayout {
     pub(super) fn set_scale_before_attach(&self, scale: f64) {
         let mut state = self.state.lock();
         state.scale = scale;
-        self.apply_preferred_scale_locked(&mut state, scale);
+        self.apply_preferred_scale_locked(&mut state);
     }
 
     /// Updates the active scale while a parent window is already attached.
     ///
     /// Deliberately leaves `accepted_size` and `negotiated_scale` untouched so an attached
     /// host frame remains governed by `set_size` rather than expanding out of its parent.
-    pub(super) fn set_scale_while_attached(&self, scale: f64) {
-        self.state.lock().scale = scale;
+    pub(super) fn set_scale_while_attached(&self, scale: f64) -> f64 {
+        std::mem::replace(&mut self.state.lock().scale, scale)
+    }
+
+    /// On a DPI decrease Windows can shrink the parent without a corresponding host
+    /// `set_size`. Negotiate the preferred size at the new DPI if the child still exceeds
+    /// that frame. A parent and child already sized by the host need no second resize.
+    pub(super) fn host_size_for_shrunk_parent(
+        &self,
+        frame: GuiSize,
+        scale: f64,
+    ) -> Option<GuiSize> {
+        let state = self.state.lock();
+        if state.scale != scale {
+            return None;
+        }
+        let accepted = self.accepted_size();
+        (accepted.width > frame.width.saturating_add(1)
+            || accepted.height > frame.height.saturating_add(1))
+        .then(|| self.preferred_size_at_active_scale(&state))
     }
 
     /// Returns the host size to request when the observed frame is below the logical minimum
@@ -128,10 +146,6 @@ impl HostGuiLayout {
             return None;
         }
         let state = self.state.lock();
-        let limits = GuiSizeLimits {
-            min: self.scale_layout_size(self.limits.min, state.scale),
-            max: self.scale_layout_size(self.limits.max, state.scale),
-        };
         // Compare against the truncated minimum rather than the rounded one used for clamping.
         // A host that scales the frame itself before reporting the scale may truncate, landing
         // 1px below the rounded minimum; treating that as clipped would scale the editor twice.
@@ -143,11 +157,7 @@ impl HostGuiLayout {
         if frame.width >= clip_threshold.width && frame.height >= clip_threshold.height {
             return None;
         }
-        let dpi = DpiConverter::with_policy(state.scale, self.dpi_policy);
-        Some(clamp_size_with_limits(
-            dpi.logical_size_to_gui(state.preferred_logical_size),
-            limits,
-        ))
+        Some(self.preferred_size_at_active_scale(&state))
     }
 
     /// Asks the host for `size` and returns the host size that is in effect afterwards.
@@ -182,8 +192,7 @@ impl HostGuiLayout {
     /// size even if the host skips `set_scale` before `get_size`.
     pub(super) fn prepare_for_new_session(&self) {
         let mut state = self.state.lock();
-        let scale = state.scale;
-        self.apply_preferred_scale_locked(&mut state, scale);
+        self.apply_preferred_scale_locked(&mut state);
     }
 
     /// Clamps a host-supplied size (from `adjust_size` or `set_size`) to the active bounds.
@@ -207,19 +216,23 @@ impl HostGuiLayout {
         clamp_size_with_limits(size, limits)
     }
 
-    fn apply_preferred_scale_locked(&self, state: &mut LayoutState, scale: f64) {
-        state.negotiated_scale = scale;
-        if !self.dpi_policy.scales_layout_with_host_dpi() {
-            return;
+    fn apply_preferred_scale_locked(&self, state: &mut LayoutState) {
+        state.negotiated_scale = state.scale;
+        if self.dpi_policy.scales_layout_with_host_dpi() {
+            self.accepted_size
+                .store(self.preferred_size_at_active_scale(state));
         }
+    }
+
+    fn preferred_size_at_active_scale(&self, state: &LayoutState) -> GuiSize {
+        let scale = state.scale;
         let dpi = DpiConverter::with_policy(scale, self.dpi_policy);
         let scaled = dpi.logical_size_to_gui(state.preferred_logical_size);
         let limits = GuiSizeLimits {
             min: self.scale_layout_size(self.limits.min, scale),
             max: self.scale_layout_size(self.limits.max, scale),
         };
-        self.accepted_size
-            .store(clamp_size_with_limits(scaled, limits));
+        clamp_size_with_limits(scaled, limits)
     }
 
     fn scale_layout_size(&self, size: GuiSize, scale: f64) -> GuiSize {
@@ -261,6 +274,13 @@ impl HostGuiLayout {
                 state.negotiated_scale = scale;
             }
         }
+        self.accepted_size.store(size);
+        self.accepted_size_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The native frame can impose a smaller size even when the host rejects a resize.
+    /// Record those bounds without losing the logical preference for a future DPI change.
+    pub(super) fn store_native_frame_size(&self, size: GuiSize) {
         self.accepted_size.store(size);
         self.accepted_size_revision.fetch_add(1, Ordering::Relaxed);
     }
