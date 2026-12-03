@@ -110,7 +110,7 @@ impl HostGuiLayout {
         self.state.lock().scale = scale;
     }
 
-    /// Returns the host size to request when the accepted frame is below the logical minimum
+    /// Returns the host size to request when the observed frame is below the logical minimum
     /// at the active scale, or `None` when the frame fits.
     ///
     /// After an attached scale increase the frame keeps the size negotiated at the previous
@@ -123,7 +123,7 @@ impl HostGuiLayout {
     /// smaller than preferred (still at or above the minimum, so not clipped) when the host
     /// reports the scale late. Avoiding clipping and double scaling takes priority, because the
     /// late report cannot be told apart from a frame the host already scaled.
-    pub(super) fn host_size_to_unclip_at_active_scale(&self) -> Option<GuiSize> {
+    pub(super) fn host_size_to_unclip_at_active_scale(&self, frame: GuiSize) -> Option<GuiSize> {
         if !self.dpi_policy.scales_layout_with_host_dpi() {
             return None;
         }
@@ -140,8 +140,7 @@ impl HostGuiLayout {
             width: (self.limits.min.width as f64 * state.scale).floor() as u32,
             height: (self.limits.min.height as f64 * state.scale).floor() as u32,
         };
-        let accepted = self.accepted_size();
-        if accepted.width >= clip_threshold.width && accepted.height >= clip_threshold.height {
+        if frame.width >= clip_threshold.width && frame.height >= clip_threshold.height {
             return None;
         }
         let dpi = DpiConverter::with_policy(state.scale, self.dpi_policy);

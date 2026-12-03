@@ -106,8 +106,30 @@ fn requests_scaled_size_when_attached_frame_falls_below_minimum() {
     });
     layout.set_scale_while_attached(1.25);
 
-    let size = layout.host_size_to_unclip_at_active_scale().unwrap();
+    let size = layout
+        .host_size_to_unclip_at_active_scale(layout.accepted_size())
+        .unwrap();
     assert_eq!((size.width, size.height), (1200, 600));
+}
+
+#[test]
+fn requests_resize_when_scale_changes_after_the_host_reads_the_initial_size() {
+    let layout = min_width_layout(GuiDpiPolicy::Windows);
+    let attached_parent = layout.accepted_size();
+    layout.set_scale_before_attach(1.5);
+    // The VST3 wrapper passes the old rectangle through adjust_size(), which can
+    // grow the child to the new minimum independently of the real parent frame.
+    layout.store_accepted_size(layout.clamp_host_size(attached_parent));
+
+    assert!(
+        layout
+            .host_size_to_unclip_at_active_scale(layout.accepted_size())
+            .is_none()
+    );
+    let size = layout
+        .host_size_to_unclip_at_active_scale(attached_parent)
+        .unwrap();
+    assert_eq!((size.width, size.height), (1440, 600));
 }
 
 #[test]
@@ -121,7 +143,11 @@ fn leaves_frame_alone_when_host_resized_before_reporting_scale() {
     });
     layout.set_scale_while_attached(1.25);
 
-    assert!(layout.host_size_to_unclip_at_active_scale().is_none());
+    assert!(
+        layout
+            .host_size_to_unclip_at_active_scale(layout.accepted_size())
+            .is_none()
+    );
 }
 
 #[test]
@@ -153,7 +179,11 @@ fn tolerates_host_truncating_the_scaled_frame_before_reporting_scale() {
     });
     layout.set_scale_while_attached(1.5);
 
-    assert!(layout.host_size_to_unclip_at_active_scale().is_none());
+    assert!(
+        layout
+            .host_size_to_unclip_at_active_scale(layout.accepted_size())
+            .is_none()
+    );
 }
 
 #[test]
@@ -162,7 +192,11 @@ fn never_requests_attached_scale_resize_on_macos_or_linux() {
         let layout = min_width_layout(policy);
         layout.set_scale_while_attached(2.0);
 
-        assert!(layout.host_size_to_unclip_at_active_scale().is_none());
+        assert!(
+            layout
+                .host_size_to_unclip_at_active_scale(layout.accepted_size())
+                .is_none()
+        );
     }
 }
 
