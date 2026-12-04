@@ -3,16 +3,18 @@ use std::time::Duration;
 
 use novonotes_run_loop::{RunLoop, RunLoopLocal};
 use parking_lot::Mutex;
-use wrac_clap_adapter::interface::{GuiSize, HostWindow, PluginError, PluginResult};
+use wrac_clap_adapter::interface::{HostWindow, PluginError};
 use wrac_host_context::PluginFormat;
 
-use super::{GuiRuntimeState, HostGuiLayout};
+use super::resize::FrameDecision;
+use super::{GuiRuntimeState, GuiSession, HostGuiLayout};
 use crate::runtime::GuiRuntimeHandle;
 use crate::window::StoredParentWindow;
 
+/// Only Windows VST3 consults the parent HWND for DPI and client bounds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum GuiParent {
-    Host(StoredParentWindow),
+    HostManaged(StoredParentWindow),
     WindowsVst3(StoredParentWindow),
 }
 
@@ -22,20 +24,20 @@ impl GuiParent {
         if cfg!(windows) && plugin_format == PluginFormat::Vst3 {
             Self::WindowsVst3(window)
         } else {
-            Self::Host(window)
+            Self::HostManaged(window)
         }
     }
 
     pub(super) fn window(self) -> StoredParentWindow {
         match self {
-            Self::Host(window) | Self::WindowsVst3(window) => window,
+            Self::HostManaged(window) | Self::WindowsVst3(window) => window,
         }
     }
 
     pub(super) fn dpi_window(self) -> Option<StoredParentWindow> {
         match self {
             Self::WindowsVst3(window) => Some(window),
-            Self::Host(_) => None,
+            Self::HostManaged(_) => None,
         }
     }
 
@@ -54,74 +56,67 @@ impl GuiParent {
     }
 }
 
+/// How the effective scale was determined for the frame negotiation.
+pub(super) enum WindowScale {
+    /// Host-managed scaling uses an explicit report or the current scale until one is known.
+    Host(f64),
+    /// With no report, use the parent window's effective DPI.
+    Parent(f64),
+}
+
+impl WindowScale {
+    pub(super) fn value(&self) -> f64 {
+        match *self {
+            Self::Host(scale) | Self::Parent(scale) => scale,
+        }
+    }
+}
+
+/// Identifies an attachment without capturing the scale or the triggering callback.
 #[derive(Clone, Copy)]
-pub(super) struct ScaleSync {
+struct Attachment {
     generation: u64,
-    parent: GuiParent,
-    event: ScaleEvent,
+    parent_revision: u64,
 }
 
-#[derive(Clone, Copy)]
-enum ScaleEvent {
-    Attached,
-    HostChanged { previous: f64, scale: f64 },
-    ParentDpi { scale: f64 },
-}
-
-impl ScaleSync {
-    pub(super) fn attached(generation: u64, parent: GuiParent) -> Self {
-        Self {
-            generation,
-            parent,
-            event: ScaleEvent::Attached,
-        }
-    }
-
-    pub(super) fn host_changed(
-        generation: u64,
-        parent: GuiParent,
-        previous: f64,
-        scale: f64,
-    ) -> Self {
-        Self {
-            generation,
-            parent,
-            event: ScaleEvent::HostChanged { previous, scale },
-        }
-    }
-
-    pub(super) fn parent_dpi(generation: u64, parent: GuiParent, scale: f64) -> Self {
-        Self {
-            generation,
-            parent,
-            event: ScaleEvent::ParentDpi { scale },
-        }
+impl Attachment {
+    fn session(self, state: &mut GuiRuntimeState) -> Option<&mut GuiSession> {
+        state.session.as_mut().filter(|session| {
+            session.generation == self.generation && session.parent_revision == self.parent_revision
+        })
     }
 }
 
+// The host can update its HWND a few UI turns after onSize or a lower scale report.
+// Back off over 224 ms total and avoid claiming the host's frame before it settles.
 const FRAME_RECHECKS: &[Duration] = &[
     Duration::from_millis(32),
     Duration::from_millis(64),
     Duration::from_millis(128),
 ];
 
-/// Poll the attached window while the host leaves scale tracking to the plugin.
-/// Each tick schedules just one successor so a scale report or a replaced runtime
-/// ends the poll without a separate timer registry.
+// VST3 wrappers that omit scale reports have no DPI-change callback. Poll only
+// while attached, and sample only while visible, when a DPI change affects the editor.
+const PARENT_DPI_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Each tick schedules only its successor. The one-shot is owned by the run loop
+/// because the controller is shared across threads and cannot own its local timer.
+/// Weak references leave the controller and host GUI free to drop before the next tick.
 pub(super) fn schedule_parent_scale_poll(
     run_loop: &RunLoopLocal,
     runtime: Weak<Mutex<GuiRuntimeState>>,
-    layout: Arc<HostGuiLayout>,
+    layout: Weak<HostGuiLayout>,
     parent: GuiParent,
     handle: GuiRuntimeHandle,
 ) {
     run_loop
-        .schedule(Duration::from_millis(500), move |run_loop| {
-            let Some(state) = runtime.upgrade() else {
+        .schedule(PARENT_DPI_POLL_INTERVAL, move |run_loop| {
+            let (Some(runtime_state), Some(gui_layout)) = (runtime.upgrade(), layout.upgrade())
+            else {
                 return;
             };
-            let (generation, changed_scale) = {
-                let state = state.lock();
+            let scale = {
+                let state = runtime_state.lock();
                 let Some(session) = state.session.as_ref().filter(|session| {
                     parent.fallback_window(state.reported_scale).is_some()
                         && session.parent == Some(parent)
@@ -129,156 +124,116 @@ pub(super) fn schedule_parent_scale_poll(
                 }) else {
                     return;
                 };
-                let current = layout.scale();
-                let changed_scale = session
+                session
                     .visible
                     .then(|| parent.inferred_scale(state.reported_scale))
                     .flatten()
-                    .filter(|scale| *scale != current);
-                if let Some(scale) = changed_scale {
-                    layout.set_scale_while_attached(scale);
-                }
-                (session.generation, changed_scale)
+                    .filter(|scale| {
+                        gui_layout.update_attached_scale(WindowScale::Parent(*scale), parent)
+                    })
             };
-            if let Some(scale) = changed_scale {
+            if let Some(scale) = scale {
                 if let Err(error) = handle.set_scale(scale) {
                     log::debug!("wxp controller: inferred parent scale was not applied: {error:?}");
                 }
-                sync_attached_scale(
-                    run_loop,
-                    &state,
-                    &layout,
-                    ScaleSync::parent_dpi(generation, parent, scale),
-                    FRAME_RECHECKS,
-                );
+                post_frame_sync(&runtime_state, &gui_layout);
             }
             schedule_parent_scale_poll(run_loop, runtime, layout, parent, handle);
         })
         .detach();
 }
 
-/// Defer host resize requests past the GUI callback. The CLAP adapter's mutation
-/// guard would reject a synchronous `set_size` response inside the callback. VST3
-/// also reapplies the initial rectangle as part of `attached()`.
-pub(super) fn post_attached_scale_sync(
-    runtime: &Arc<Mutex<GuiRuntimeState>>,
-    layout: &Arc<HostGuiLayout>,
-    sync: ScaleSync,
-) {
-    if sync.parent.dpi_window().is_none()
-        && layout
-            .host_size_to_unclip_at_active_scale(layout.accepted_size())
-            .is_none()
-    {
-        return;
-    }
-    let runtime = runtime.clone();
-    let layout = layout.clone();
+/// Coalesce checks and defer them past the CLAP callback. A host can call onSize
+/// synchronously from resizeView, and VST3 can still be applying the opening frame.
+pub(super) fn post_frame_sync(runtime: &Arc<Mutex<GuiRuntimeState>>, layout: &Arc<HostGuiLayout>) {
+    let attachment = {
+        let mut state = runtime.lock();
+        let Some(session) = state.session.as_mut() else {
+            return;
+        };
+        if session.parent.is_none() || session.frame_sync_queued || !layout.frame_sync_pending() {
+            return;
+        }
+        session.frame_sync_queued = true;
+        Attachment {
+            generation: session.generation,
+            parent_revision: session.parent_revision,
+        }
+    };
+    let weak_runtime = Arc::downgrade(runtime);
+    let weak_layout = Arc::downgrade(layout);
     if RunLoop::post(move |run_loop| {
-        sync_attached_scale(run_loop, &runtime, &layout, sync, FRAME_RECHECKS);
+        sync_attached_frame(
+            run_loop,
+            weak_runtime,
+            weak_layout,
+            attachment,
+            FRAME_RECHECKS,
+        );
     })
     .is_err()
     {
-        log::warn!("wxp controller: attached scale sync could not be posted");
+        if let Some(session) = attachment.session(&mut runtime.lock()) {
+            session.frame_sync_queued = false;
+        }
+        log::warn!("wxp controller: attached frame sync could not be posted");
     }
 }
 
-fn sync_attached_scale(
+fn sync_attached_frame(
     run_loop: &RunLoopLocal,
-    runtime: &Arc<Mutex<GuiRuntimeState>>,
-    layout: &Arc<HostGuiLayout>,
-    sync: ScaleSync,
+    weak_runtime: Weak<Mutex<GuiRuntimeState>>,
+    weak_layout: Weak<HostGuiLayout>,
+    attachment: Attachment,
     rechecks: &'static [Duration],
 ) {
-    if attached_runtime(runtime, sync).is_err() {
+    let (Some(runtime), Some(layout)) = (weak_runtime.upgrade(), weak_layout.upgrade()) else {
         return;
-    }
-    let scale = layout.scale();
-    match sync.event {
-        ScaleEvent::HostChanged {
-            scale: expected, ..
-        } if expected != scale => return,
-        ScaleEvent::ParentDpi { scale: expected }
-            if expected != scale || runtime.lock().reported_scale.is_some() =>
-        {
+    };
+    let decision = {
+        let mut state = runtime.lock();
+        let Some(session) = attachment.session(&mut state) else {
             return;
-        }
-        _ => {}
-    }
-    // The accepted size tracks the child. The native frame can change independently
-    // of VST3 onSize when Windows scales the host's window.
-    let accepted = layout.accepted_size();
-    let dpi_window = sync.parent.dpi_window();
-    let native = dpi_window.and_then(StoredParentWindow::win32_client_size);
-    let frame = native.map_or(accepted, |native| GuiSize {
-        width: native.width.min(accepted.width),
-        height: native.height.min(accepted.height),
-    });
-    let (size, waiting_for_parent) = match sync.event {
-        ScaleEvent::ParentDpi { .. } => {
-            let size = layout.host_size_for_parent_dpi(native, scale);
-            // onSize can arrive before the native bounds settle. Give the host a chance
-            // to finish when the child already has the right size.
-            let waiting = size.is_some() && layout.host_size_for_parent_dpi(None, scale).is_none();
-            (size, waiting)
-        }
-        ScaleEvent::HostChanged { previous, .. } if previous > scale && dpi_window.is_some() => {
-            let size = layout
-                .host_size_for_shrunk_parent(frame, scale)
-                .or_else(|| layout.host_size_to_unclip_at_active_scale(frame));
-            // Some hosts report the lower scale before shrinking their HWND. Retry only
-            // while a resize is still plausible, and never retry a request already made.
-            let waiting = size.is_none() && layout.host_size_for_parent_dpi(None, scale).is_some();
-            (size, waiting)
-        }
-        _ => (layout.host_size_to_unclip_at_active_scale(frame), false),
+        };
+        let native = session
+            .parent
+            .and_then(GuiParent::dpi_window)
+            .and_then(StoredParentWindow::win32_client_size);
+        let decision = layout.reconcile_frame(native, !rechecks.is_empty());
+        session.frame_sync_queued = matches!(decision, FrameDecision::Recheck);
+        decision
     };
-    if waiting_for_parent && let Some((&delay, remaining)) = rechecks.split_first() {
-        let runtime = Arc::downgrade(runtime);
-        let layout = layout.clone();
-        run_loop
-            .schedule(delay, move |run_loop| {
-                if let Some(runtime) = runtime.upgrade() {
-                    sync_attached_scale(run_loop, &runtime, &layout, sync, remaining);
+    match decision {
+        FrameDecision::Done => {}
+        FrameDecision::Recheck => {
+            let (&delay, remaining) = rechecks.split_first().expect("recheck needs a delay");
+            run_loop
+                .schedule(delay, move |run_loop| {
+                    sync_attached_frame(run_loop, weak_runtime, weak_layout, attachment, remaining);
+                })
+                .detach();
+        }
+        FrameDecision::Resize(size) => {
+            // The host can destroy or reparent the editor during resizeView.
+            if let Err(error) = layout.request_host_resize(size, |size| {
+                let handle = {
+                    let mut state = runtime.lock();
+                    attachment
+                        .session(&mut state)
+                        .ok_or(PluginError::InvalidState)?
+                        .handle
+                        .clone()
+                };
+                match handle {
+                    Some(handle) => handle.set_size(size),
+                    // Pending runtime creation will use the host's accepted size.
+                    None => Ok(()),
                 }
-            })
-            .detach();
-        return;
+            }) {
+                log::debug!("wxp controller: attached frame resize was not applied: {error:?}");
+            }
+        }
     }
-    let Some(size) = size else {
-        return;
-    };
-    log::debug!(
-        "wxp controller: requesting host resize for attached scale: frame={}x{}, requested={}x{}",
-        frame.width,
-        frame.height,
-        size.width,
-        size.height
-    );
-    // A host can destroy the editor from its resize callback. Look the runtime up
-    // again before applying the size. Pending creation reads the accepted size itself.
-    let apply_size = |size| match attached_runtime(runtime, sync)? {
-        Some(handle) => handle.set_size(size),
-        None => Ok(()),
-    };
-    if let Err(error) = layout.request_host_resize(size, apply_size) {
-        log::debug!("wxp controller: attached scale resize was not applied: {error:?}");
-    }
-}
-
-fn attached_runtime(
-    runtime: &Mutex<GuiRuntimeState>,
-    sync: ScaleSync,
-) -> PluginResult<Option<GuiRuntimeHandle>> {
-    let state = runtime.lock();
-    let session = state
-        .session
-        .as_ref()
-        .filter(|session| {
-            session.generation == sync.generation && session.parent == Some(sync.parent)
-        })
-        .ok_or(PluginError::InvalidState)?;
-    Ok(session.handle.clone())
 }
 
 /// Queries the native parent window's effective DPI scale on Windows.

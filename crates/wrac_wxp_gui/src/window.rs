@@ -54,7 +54,7 @@ impl StoredParentWindow {
         }
     }
 
-    /// Reads the VST3 parent client size in the parent window's DPI coordinate space.
+    /// Reads the parent client size in the parent window's DPI coordinate space.
     /// Call on the GUI thread while the host parent is still attached.
     #[cfg(windows)]
     pub(crate) fn win32_client_size(self) -> Option<GuiSize> {
