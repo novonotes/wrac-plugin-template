@@ -119,16 +119,7 @@ tresult PLUGIN_API WrappedView::attached(void *parent, FIDString /*type*/)
   _extgui->set_parent(_plugin, &_window);
   _attached = true;
   if (_extgui->can_resize(_plugin))
-  {
-    uint32_t w = _rect.getWidth();
-    uint32_t h = _rect.getHeight();
-    if (_extgui->adjust_size(_plugin, &w, &h))
-    {
-      _rect.right = _rect.left + w + 1;
-      _rect.bottom = _rect.top + h + 1;
-    }
-    _extgui->set_size(_plugin, w, h);
-  }
+    apply_host_size();
   _extgui->show(_plugin);
   return kResultOk;
 }
@@ -186,6 +177,9 @@ tresult PLUGIN_API WrappedView::onSize(ViewRect *newSize)
   {
     if (_extgui->can_resize(_plugin))
     {
+#if WIN
+      apply_host_size();
+#else
       uint32_t w = _rect.getWidth();
       uint32_t h = _rect.getHeight();
       if (_extgui->adjust_size(_plugin, &w, &h))
@@ -193,10 +187,8 @@ tresult PLUGIN_API WrappedView::onSize(ViewRect *newSize)
         _rect.right = _rect.left + w;
         _rect.bottom = _rect.top + h;
       }
-      if (_extgui->set_size(_plugin, w, h))
-      {
-        return kResultOk;
-      }
+      _extgui->set_size(_plugin, w, h);
+#endif
     }
     else
     {
@@ -204,6 +196,27 @@ tresult PLUGIN_API WrappedView::onSize(ViewRect *newSize)
     }
   }
   return kResultOk;
+}
+
+void WrappedView::apply_host_size()
+{
+#if WIN
+  // checkSizeConstraint handles tentative sizes. A delivered rect can still
+  // be at the old DPI or outside the constraints. Forward it unchanged so the
+  // plug-in can fit the view to the pixels the host actually allocated.
+  if (_rect.getWidth() <= 0 || _rect.getHeight() <= 0)
+    return;
+  _extgui->set_size(_plugin, _rect.getWidth(), _rect.getHeight());
+#else
+  uint32_t w = _rect.getWidth();
+  uint32_t h = _rect.getHeight();
+  if (_extgui->adjust_size(_plugin, &w, &h))
+  {
+    _rect.right = _rect.left + w + 1;
+    _rect.bottom = _rect.top + h + 1;
+  }
+  _extgui->set_size(_plugin, w, h);
+#endif
 }
 
 tresult PLUGIN_API WrappedView::onFocus(TBool state)

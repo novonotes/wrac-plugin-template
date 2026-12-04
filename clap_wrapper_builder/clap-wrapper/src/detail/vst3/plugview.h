@@ -96,6 +96,7 @@ class WrappedView : public Steinberg::IPlugView,
 
  private:
   void ensure_ui();
+  void apply_host_size();
   void drop_ui();
   void releaseAdditionalReferences();
   const clap_plugin_t *_plugin = nullptr;
