@@ -178,6 +178,23 @@ fn skips_resize_when_host_confirms_frame_during_scale_handoff() {
 }
 
 #[test]
+fn keeps_host_container_larger_than_an_already_sized_editor() {
+    let (controller, host) = inferred_attachment_controller(ResizeResponse::Accept);
+    begin_inferred_attachment(&controller, 1.25);
+    controller.set_size(size(800, 450)).unwrap();
+
+    assert!(matches!(
+        controller
+            .layout
+            .reconcile_frame(Some(size(960, 600)), true),
+        FrameDecision::Done
+    ));
+    dispatch_frame_resize(&controller.layout, size(960, 600)).unwrap();
+    assert!(host.requests.lock().is_empty());
+    assert_eq!(dimensions(controller.get_size().unwrap()), (800, 450));
+}
+
+#[test]
 fn rejected_frame_resize_is_not_requeued_until_effective_scale_changes() {
     let (controller, host) = inferred_attachment_controller(ResizeResponse::Reject);
     let initial = controller.get_size().unwrap();

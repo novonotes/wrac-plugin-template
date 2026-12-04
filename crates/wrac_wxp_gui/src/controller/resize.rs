@@ -26,7 +26,12 @@ impl HostFrame {
 
 #[derive(Clone, Copy)]
 enum FrameGoal {
-    /// The host may have applied the new frame before reporting scale.
+    /// Keep a usable host frame after a late scale report. Ableton Live can send
+    /// the report after attachment and onSize with Auto-Scale Plug-In Window off.
+    /// Other hosts may already have scaled the frame before reporting. In that
+    /// order the saved preference can include the host's resize at the old scale,
+    /// so requesting it again could scale the editor twice. Accept a frame above
+    /// the scaled minimum even if the editor opens smaller than its preference.
     PreventClipping,
     /// Keep the editor's logical preference when following the parent DPI.
     PreserveLogicalSize,
@@ -35,8 +40,11 @@ enum FrameGoal {
 }
 
 pub(super) enum FrameDecision {
+    /// Complete the check with the current geometry.
     Done,
+    /// Check again after the host has had time to update its native frame.
     Recheck,
+    /// Ask the host to apply the preferred frame for the active scale.
     Resize(GuiSize),
 }
 
@@ -132,6 +140,8 @@ impl HostGuiLayout {
         self.prepare_size_proposal(&mut state);
     }
 
+    /// Start frame negotiation at the effective scale for the new parent.
+    /// The host may still be applying the opening size it got before attachment.
     pub(super) fn begin_attachment(&self, scale: WindowScale) {
         let mut state = self.state.lock();
         state.scale = scale.value();
@@ -351,12 +361,16 @@ fn frame_decision(
     let parent = native.unwrap_or(child);
     let fits = |size: GuiSize| size.width >= min.width && size.height >= min.height;
     let child_at_preference = sizes_within_rounding(child, preferred);
+    let parent_clips_child = parent.width.saturating_add(1) < child.width
+        || parent.height.saturating_add(1) < child.height;
     match goal {
         FrameGoal::PreserveLogicalSize => {
             if !child_at_preference {
                 return FrameDecision::Resize(preferred);
             }
-            if !sizes_within_rounding(parent, preferred) {
+            // Some hosts pass a container larger than the editor. Once the
+            // child has the intended size, only a clipping parent needs action.
+            if parent_clips_child {
                 // onSize can finish before the host sizes its HWND.
                 return if can_recheck && matches!(frame, HostFrame::Confirmed(_)) {
                     FrameDecision::Recheck
@@ -370,9 +384,7 @@ fn frame_decision(
                 return FrameDecision::Resize(preferred);
             }
             if matches!(goal, FrameGoal::FollowSmallerParent) {
-                if parent.width.saturating_add(1) < child.width
-                    || parent.height.saturating_add(1) < child.height
-                {
+                if parent_clips_child {
                     return FrameDecision::Resize(preferred);
                 }
                 if can_recheck && !child_at_preference {

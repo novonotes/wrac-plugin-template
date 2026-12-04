@@ -124,13 +124,14 @@ pub(super) fn schedule_parent_scale_poll(
                 }) else {
                     return;
                 };
-                session
-                    .visible
-                    .then(|| parent.inferred_scale(state.reported_scale))
-                    .flatten()
-                    .filter(|scale| {
-                        gui_layout.update_attached_scale(WindowScale::Parent(*scale), parent)
-                    })
+                if session.visible
+                    && let Some(scale) = parent.inferred_scale(state.reported_scale)
+                    && gui_layout.update_attached_scale(WindowScale::Parent(scale), parent)
+                {
+                    Some(scale)
+                } else {
+                    None
+                }
             };
             if let Some(scale) = scale {
                 if let Err(error) = handle.set_scale(scale) {
@@ -206,7 +207,16 @@ fn sync_attached_frame(
     match decision {
         FrameDecision::Done => {}
         FrameDecision::Recheck => {
-            let (&delay, remaining) = rechecks.split_first().expect("recheck needs a delay");
+            let Some((&delay, remaining)) = rechecks.split_first() else {
+                if let Some(session) = attachment.session(&mut runtime.lock()) {
+                    session.frame_sync_queued = false;
+                }
+                debug_assert!(
+                    false,
+                    "frame reconciliation requested a recheck without a delay"
+                );
+                return;
+            };
             run_loop
                 .schedule(delay, move |run_loop| {
                     sync_attached_frame(run_loop, weak_runtime, weak_layout, attachment, remaining);
