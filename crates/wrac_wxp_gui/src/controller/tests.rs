@@ -173,19 +173,58 @@ fn skips_resize_when_host_confirms_frame_during_scale_handoff() {
 
 #[test]
 fn host_resize_before_scale_report_preserves_logical_baseline() {
-    let (controller, host) = inferred_attachment_controller(ResizeResponse::Accept);
-    controller.set_scale(1.0).unwrap();
-    controller.runtime.lock().session.as_mut().unwrap().parent = Some(WINDOWS_PARENT);
-    controller.layout.begin_attachment(WindowScale::Host(1.0));
+    // The host may resize above the old scale's maximum before reporting the new DPI.
+    for (scale, applied) in [(1.5, size(960, 540)), (3.0, size(1920, 1080))] {
+        let (controller, host) = inferred_attachment_controller(ResizeResponse::Accept);
+        controller.set_scale(1.0).unwrap();
+        controller.runtime.lock().session.as_mut().unwrap().parent = Some(WINDOWS_PARENT);
+        controller.layout.begin_attachment(WindowScale::Host(1.0));
 
-    controller.set_size(size(960, 540)).unwrap();
-    controller.set_size(size(960, 540)).unwrap();
-    controller.set_scale(1.5).unwrap();
+        controller.set_size(applied).unwrap();
+        controller.set_size(applied).unwrap();
+        controller.set_scale(scale).unwrap();
+        dispatch_frame_resize(&controller.layout).unwrap();
+        assert!(host.requests.lock().is_empty());
+
+        controller.create(default_gui_configuration()).unwrap();
+        assert_eq!(
+            dimensions(controller.get_size().unwrap()),
+            dimensions(applied)
+        );
+    }
+}
+
+#[test]
+fn keeps_host_frame_outside_constraints_without_saving_it_as_preference() {
+    let (controller, host) = inferred_attachment_controller(ResizeResponse::Accept);
+    controller.set_scale(1.25).unwrap();
+    controller.runtime.lock().session.as_mut().unwrap().parent = Some(WINDOWS_PARENT);
+    controller.layout.begin_attachment(WindowScale::Host(1.25));
+    let preference = size(1000, 600);
+    controller.set_size(preference).unwrap();
     dispatch_frame_resize(&controller.layout).unwrap();
+
+    // A host can apply a resize without honoring the result of checkSizeConstraint.
+    for proposed in [size(760, 550), size(2100, 700)] {
+        assert_ne!(
+            dimensions(controller.adjust_size(proposed).unwrap()),
+            dimensions(proposed)
+        );
+        controller.set_size(proposed).unwrap();
+        assert_eq!(
+            dimensions(controller.get_size().unwrap()),
+            dimensions(proposed)
+        );
+        dispatch_frame_resize(&controller.layout).unwrap();
+    }
     assert!(host.requests.lock().is_empty());
 
+    controller.destroy();
     controller.create(default_gui_configuration()).unwrap();
-    assert_eq!(dimensions(controller.get_size().unwrap()), (960, 540));
+    assert_eq!(
+        dimensions(controller.get_size().unwrap()),
+        dimensions(preference)
+    );
 }
 
 #[test]

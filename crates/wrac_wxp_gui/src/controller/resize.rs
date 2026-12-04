@@ -9,21 +9,6 @@ use crate::dpi::{DpiConverter, GuiDpiPolicy};
 use super::GuiSizeLimits;
 use super::scale::{GuiParent, WindowScale};
 
-/// The opening suggestion also bootstraps the child. The host confirms its size
-/// through onSize or by accepting a resize request.
-enum HostFrame {
-    Proposed(GuiSize),
-    Confirmed(GuiSize),
-}
-
-impl HostFrame {
-    fn size(&self) -> GuiSize {
-        match *self {
-            Self::Proposed(size) | Self::Confirmed(size) => size,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 enum FrameGoal {
     /// Keep a usable host frame after a late scale report. Ableton Live can send
@@ -38,7 +23,8 @@ enum FrameGoal {
 }
 
 struct LayoutState {
-    frame: HostFrame,
+    // The opening proposal bootstraps the child until the host supplies a frame.
+    frame: GuiSize,
     // Count reentrant onSize confirmations even if they echo the existing frame.
     confirmation_revision: u64,
     // Consumed before entering the host. Only a new attachment or effective
@@ -51,12 +37,13 @@ struct LayoutState {
     // rescaling rounded physical integers avoids rounding drift across DPI changes and keeps
     // reopen sizing accurate even when an attached host updates scale without sending set_size.
     preferred_logical_size: LogicalSize<f64>,
-    // An onSize can arrive just before the host declares which DPI it used.
+    // A changed onSize can arrive just before the host reports the DPI it used.
+    // Keep the previous preference until the next effective scale change or new proposal.
     preference_before_resize: Option<LogicalSize<f64>>,
     // Scale last negotiated before parent attachment (or confirmed by a subsequent host
     // resize). While attached, a host may report a newer scale without enlarging its parent
-    // frame; keeping the minimum clamp anchored to `negotiated_scale.min(scale)` prevents
-    // `adjust_size` / `set_size` from expanding the child WebView past the host frame.
+    // frame. Allow tentative host sizes at either scale while the host is applying the
+    // new frame.
     negotiated_scale: f64,
 }
 
@@ -101,7 +88,7 @@ impl HostGuiLayout {
         let size = clamp_size_with_limits(size, limits);
         Self {
             state: Mutex::new(LayoutState {
-                frame: HostFrame::Proposed(size),
+                frame: size,
                 confirmation_revision: 0,
                 frame_goal: None,
                 scale: 1.0,
@@ -118,7 +105,7 @@ impl HostGuiLayout {
 
     /// Returns the proposal before negotiation and the applied size afterwards.
     pub(super) fn host_size(&self) -> GuiSize {
-        self.state.lock().frame.size()
+        self.state.lock().frame
     }
 
     pub(super) fn scale(&self) -> f64 {
@@ -161,7 +148,7 @@ impl HostGuiLayout {
                 && matches!(scale, WindowScale::Host(_))
                 && let Some(preference) = previous_preference
                 && sizes_within_rounding(
-                    state.frame.size(),
+                    state.frame,
                     self.preferred_size_at_scale(preference, state.scale),
                 )
             {
@@ -187,7 +174,7 @@ impl HostGuiLayout {
         let mut state = self.state.lock();
         let goal = state.frame_goal.take()?;
         let preferred = self.preferred_size_at_scale(state.preferred_logical_size, state.scale);
-        let actual = state.frame.size();
+        let actual = state.frame;
         let needs_resize = match goal {
             FrameGoal::PreserveLogicalSize => !sizes_within_rounding(actual, preferred),
             FrameGoal::PreventClipping => {
@@ -220,7 +207,7 @@ impl HostGuiLayout {
         {
             let state = self.state.lock();
             if state.confirmation_revision != previous_revision {
-                return Ok(state.frame.size());
+                return Ok(state.frame);
             }
         }
         resize_result?;
@@ -270,19 +257,22 @@ impl HostGuiLayout {
         let size = if self.dpi_policy.scales_layout_with_host_dpi() {
             self.preferred_size_at_scale(state.preferred_logical_size, state.scale)
         } else {
-            state.frame.size()
+            state.frame
         };
-        state.frame = HostFrame::Proposed(size);
+        state.frame = size;
     }
 
     fn preferred_size_at_scale(&self, logical_size: LogicalSize<f64>, scale: f64) -> GuiSize {
         let dpi = DpiConverter::with_policy(scale, self.dpi_policy);
         let scaled = dpi.logical_size_to_gui(logical_size);
-        let limits = GuiSizeLimits {
+        clamp_size_with_limits(scaled, self.scaled_limits(scale))
+    }
+
+    fn scaled_limits(&self, scale: f64) -> GuiSizeLimits {
+        GuiSizeLimits {
             min: self.scale_layout_size(self.limits.min, scale),
             max: self.scale_layout_size(self.limits.max, scale),
-        };
-        clamp_size_with_limits(scaled, limits)
+        }
     }
 
     fn scale_layout_size(&self, size: GuiSize, scale: f64) -> GuiSize {
@@ -297,10 +287,7 @@ impl HostGuiLayout {
         // boundary unit before clamping so limits remain comparable to host callbacks.
         let host_size = dpi.logical_size_to_gui(size);
         let limits = if self.dpi_policy.scales_layout_with_host_dpi() {
-            GuiSizeLimits {
-                min: self.scale_layout_size(self.limits.min, scale),
-                max: self.scale_layout_size(self.limits.max, scale),
-            }
+            self.scaled_limits(scale)
         } else {
             self.limits
         };
@@ -310,12 +297,13 @@ impl HostGuiLayout {
 
     pub(super) fn store_accepted_size(&self, size: GuiSize) {
         let mut state = self.state.lock();
-        let previous = state.frame.size();
+        let previous = state.frame;
         let size_changed = previous.width != size.width || previous.height != size.height;
         if size_changed && self.dpi_policy.scales_layout_with_host_dpi() {
             let scale = state.scale;
-            let min_at_scale = self.scale_layout_size(self.limits.min, scale);
-            let fits = size.width >= min_at_scale.width && size.height >= min_at_scale.height;
+            let limits = self.scaled_limits(scale);
+            let fits = (limits.min.width..=limits.max.width).contains(&size.width)
+                && (limits.min.height..=limits.max.height).contains(&size.height);
             // During a DPI transition, a host that confirms the scaled preference can
             // round differently. Retain the logical baseline so monitor moves do not
             // accumulate rounding error or change the size at the original DPI.
@@ -324,21 +312,20 @@ impl HostGuiLayout {
                     size,
                     self.preferred_size_at_scale(state.preferred_logical_size, scale),
                 );
-            // The VST3 host can still be using the opening rectangle it read
-            // at the previous DPI. Keep the pending target when that frame would clip.
-            if !confirms_scaled_preference && (fits || state.frame_goal.is_none()) {
+            // onSize can deliver an unconstrained frame. Mirror it to the child, but
+            // keep a supported logical preference for reopening and future DPI changes.
+            state.preference_before_resize = Some(state.preferred_logical_size);
+            if fits && !confirms_scaled_preference {
                 let dpi = DpiConverter::with_policy(scale, self.dpi_policy);
-                state.preference_before_resize = Some(state.preferred_logical_size);
                 state.preferred_logical_size = dpi.gui_size_to_logical(size);
             }
-            // Once the host actually delivers a frame at least as large as the new scale's
-            // minimum, promote `negotiated_scale` so subsequent resizes enforce the scaled
-            // minimum as well.
+            // A frame within the new scale's limits completes negotiation so subsequent
+            // resize constraints use that scale.
             if fits {
                 state.negotiated_scale = scale;
             }
         }
-        state.frame = HostFrame::Confirmed(size);
+        state.frame = size;
         state.confirmation_revision = state.confirmation_revision.wrapping_add(1);
     }
 

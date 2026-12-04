@@ -708,9 +708,8 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
     }
 
     fn set_size(&self, requested_size: GuiSize) -> PluginResult<()> {
-        // The VST3 wrapper queries adjust_size before forwarding onSize. Both callbacks
-        // need the current parent DPI so a resize delivered before the poll is interpreted
-        // in the new scale and does not replace the saved preference using the old one.
+        // onSize can arrive before the DPI poll. Interpret the applied rectangle
+        // at the current DPI so it cannot replace the saved preference at the old scale.
         let changed_scale = refresh_parent_scale(&self.runtime, &self.layout);
         let (handle, parent) = {
             let state = self.runtime.lock();
@@ -721,7 +720,8 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
             )
         };
         // Windows VST3 has already reported the frame it actually applied.
-        // Adjusting it here would claim pixels the host has not allocated.
+        // Mirror it even when it falls outside checkSizeConstraint, so the child
+        // stays within the pixels the host allocated.
         let size = if parent.and_then(GuiParent::dpi_window).is_some() {
             requested_size
         } else {

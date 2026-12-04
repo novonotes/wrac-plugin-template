@@ -24,7 +24,7 @@ impl TryFrom<HostWindow> for ParentWindowHandle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum StoredParentWindow {
     Cocoa { ns_view: usize },
     Win32 { hwnd: isize },

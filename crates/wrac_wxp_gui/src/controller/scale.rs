@@ -11,7 +11,7 @@ use crate::window::StoredParentWindow;
 
 /// A VST3 wrapper may leave DPI reporting to the plugin on Windows. Keep that
 /// fallback scoped to VST3 so a CLAP or AAX host can use its own scaling policy.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(super) enum GuiParent {
     HostManaged(StoredParentWindow),
     WindowsVst3(StoredParentWindow),
@@ -95,8 +95,8 @@ impl Attachment {
     }
 }
 
-// VST3 wrappers that omit scale reports have no DPI-change callback. Poll only
-// while attached, and sample only while visible, when a DPI change affects the editor.
+// VST3 wrappers that omit scale reports have no DPI-change callback. Hidden editors
+// can defer the check until show, so only visible editors need a continuing poll.
 const PARENT_DPI_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Refresh the scale before handling a host size or showing an already attached
@@ -113,6 +113,8 @@ pub(super) fn refresh_parent_scale(
         parent.fallback_window(state.reported_scale)?;
         (Attachment::from(session), parent)
     };
+    // Query the host-owned HWND outside the controller lock. The host may have
+    // reported a scale or changed parents before we can apply the observation.
     let scale = parent.inferred_scale(None)?;
     let mut state = runtime.lock();
     if state.reported_scale.is_some() {
