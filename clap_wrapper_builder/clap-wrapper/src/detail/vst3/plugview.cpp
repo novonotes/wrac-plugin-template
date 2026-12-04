@@ -178,7 +178,7 @@ tresult PLUGIN_API WrappedView::onSize(ViewRect *newSize)
     if (_extgui->can_resize(_plugin))
     {
 #if WIN
-      if (apply_host_size())
+      apply_host_size();
 #else
       uint32_t w = _rect.getWidth();
       uint32_t h = _rect.getHeight();
@@ -187,11 +187,8 @@ tresult PLUGIN_API WrappedView::onSize(ViewRect *newSize)
         _rect.right = _rect.left + w;
         _rect.bottom = _rect.top + h;
       }
-      if (_extgui->set_size(_plugin, w, h))
+      _extgui->set_size(_plugin, w, h);
 #endif
-      {
-        return kResultOk;
-      }
     }
     else
     {
@@ -201,15 +198,15 @@ tresult PLUGIN_API WrappedView::onSize(ViewRect *newSize)
   return kResultOk;
 }
 
-bool WrappedView::apply_host_size()
+void WrappedView::apply_host_size()
 {
 #if WIN
   // checkSizeConstraint handles tentative sizes. A delivered rect can still
-  // be at the old DPI. Expanding it here hides that from the plugin and can
-  // leave the child larger than the host's window.
+  // be at the old DPI or outside the constraints. Forward it unchanged so the
+  // plug-in can fit the view to the pixels the host actually allocated.
   if (_rect.getWidth() <= 0 || _rect.getHeight() <= 0)
-    return false;
-  return _extgui->set_size(_plugin, _rect.getWidth(), _rect.getHeight());
+    return;
+  _extgui->set_size(_plugin, _rect.getWidth(), _rect.getHeight());
 #else
   uint32_t w = _rect.getWidth();
   uint32_t h = _rect.getHeight();
@@ -218,7 +215,7 @@ bool WrappedView::apply_host_size()
     _rect.right = _rect.left + w + 1;
     _rect.bottom = _rect.top + h + 1;
   }
-  return _extgui->set_size(_plugin, w, h);
+  _extgui->set_size(_plugin, w, h);
 #endif
 }
 
