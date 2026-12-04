@@ -6,7 +6,7 @@ use raw_window_handle::{
     AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle,
     WindowHandle, XcbWindowHandle,
 };
-use wrac_clap_adapter::interface::{GuiSize, HostWindow, PluginError, PluginResult};
+use wrac_clap_adapter::interface::{HostWindow, PluginError, PluginResult};
 
 /// Wrapper that exposes the host parent window as a `raw-window-handle`.
 /// Platform branching and handle lifetime concerns are absorbed here once and
@@ -52,51 +52,6 @@ impl StoredParentWindow {
             Self::Win32 { hwnd } => Some(hwnd as *mut c_void),
             _ => None,
         }
-    }
-
-    /// Reads the parent client size in the parent window's DPI coordinate space.
-    /// Call on the GUI thread while the host parent is still attached.
-    #[cfg(windows)]
-    pub(crate) fn win32_client_size(self) -> Option<GuiSize> {
-        use windows_sys::Win32::Foundation::RECT;
-        use windows_sys::Win32::UI::HiDpi::{
-            GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
-
-        let hwnd = self.win32_hwnd()?;
-        let context = unsafe { GetWindowDpiAwarenessContext(hwnd) };
-        if context.is_null() {
-            return None;
-        }
-        // Deferred GUI work can run in a different DPI context than the host callback.
-        // Read in the same coordinate space that WXP uses to size the child window.
-        let previous_context = unsafe { SetThreadDpiAwarenessContext(context) };
-        if previous_context.is_null() {
-            return None;
-        }
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        let result = unsafe { GetClientRect(hwnd, &mut rect) };
-        unsafe { SetThreadDpiAwarenessContext(previous_context) };
-
-        // A host may still be laying out its parent. An empty frame is not a usable size.
-        if result == 0 || rect.right <= 0 || rect.bottom <= 0 {
-            return None;
-        }
-        Some(GuiSize {
-            width: rect.right as u32,
-            height: rect.bottom as u32,
-        })
-    }
-
-    #[cfg(not(windows))]
-    pub(crate) fn win32_client_size(self) -> Option<GuiSize> {
-        None
     }
 
     pub(crate) fn to_parent_window_handle(self) -> PluginResult<ParentWindowHandle> {

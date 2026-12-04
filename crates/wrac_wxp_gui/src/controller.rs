@@ -22,7 +22,8 @@ use self::defaults::{default_gui_api, default_gui_configuration};
 use self::resize::HostGuiLayout;
 pub use self::resize::WxpGuiResizeHandle;
 use self::scale::{
-    GuiParent, WindowScale, native_scale_for_parent, post_frame_sync, schedule_parent_scale_poll,
+    GuiParent, WindowScale, native_scale_for_parent, observe_parent_scale, post_frame_sync,
+    refresh_parent_scale,
 };
 
 /// Minimum and maximum editor bounds.
@@ -87,6 +88,7 @@ struct GuiSession {
     parent: Option<GuiParent>,
     parent_revision: u64,
     frame_sync_queued: bool,
+    parent_scale_poll_queued: bool,
     parent_lease: Option<GuiThreadLease>,
     handle: Option<GuiRuntimeHandle>,
     visible: bool,
@@ -328,7 +330,6 @@ fn schedule_runtime_creation(
         }
 
         let mut state = runtime_for_callback.lock();
-        let observe_parent_scale = parent.fallback_window(state.reported_scale).is_some();
         let Some(session) = state.session.as_mut() else {
             drop(state);
             handle.destroy();
@@ -373,15 +374,7 @@ fn schedule_runtime_creation(
         }
         log::debug!("wxp controller: posted runtime creation completed: generation={generation}");
         drop(state);
-        if observe_parent_scale {
-            schedule_parent_scale_poll(
-                run_loop,
-                Arc::downgrade(&runtime_for_callback),
-                Arc::downgrade(&layout_for_callback),
-                parent,
-                handle,
-            );
-        }
+        observe_parent_scale(&runtime_for_callback, &layout_for_callback);
         schedule_pending_runtime_creation(
             factory_for_callback,
             runtime_for_callback,
@@ -620,12 +613,15 @@ impl PluginGuiQueryExtension for WxpGuiController {
     }
 
     fn adjust_size(&self, size: GuiSize) -> PluginResult<GuiSize> {
-        let state = self.runtime.lock();
-        let scale = state
-            .session
-            .as_ref()
-            .and_then(|session| session.parent)
-            .and_then(|parent| parent.inferred_scale(state.reported_scale));
+        let window = {
+            let state = self.runtime.lock();
+            state
+                .session
+                .as_ref()
+                .and_then(|session| session.parent)
+                .and_then(|parent| parent.fallback_window(state.reported_scale))
+        };
+        let scale = window.and_then(native_scale_for_parent);
         Ok(match scale {
             Some(scale) => self.layout.clamp_host_size_at_parent_dpi(size, scale),
             None => self.layout.clamp_host_size(size),
@@ -659,6 +655,7 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
                 parent: None,
                 parent_revision: 0,
                 frame_sync_queued: false,
+                parent_scale_poll_queued: false,
                 parent_lease: None,
                 handle: None,
                 // Some wrappers treat attachment to the parent as an implicit show and never
@@ -683,22 +680,23 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
         if !scale.is_finite() || scale <= 0.0 {
             return Err(PluginError::Message("invalid GUI scale".into()));
         }
-        let (handle, scale, parent) = {
+        let (handle, parent) = {
             let mut state = self.runtime.lock();
             state.reported_scale = Some(scale);
             let session = state.session.as_ref();
-            let parent = session.and_then(|session| session.parent);
-            let scale = self.correct_host_scale(scale, parent.map(GuiParent::window));
-            match parent {
-                Some(parent) => {
-                    self.layout
-                        .update_attached_scale(WindowScale::Host(scale), parent);
-                }
-                None => self.layout.set_scale_before_attach(scale),
-            }
-            let handle = session.and_then(|session| session.handle.clone());
-            (handle, scale, parent)
+            (
+                session.and_then(|session| session.handle.clone()),
+                session.and_then(|session| session.parent),
+            )
         };
+        let scale = self.correct_host_scale(scale, parent.and_then(GuiParent::dpi_window));
+        match parent {
+            Some(parent) => {
+                self.layout
+                    .update_attached_scale(WindowScale::Host(scale), parent);
+            }
+            None => self.layout.set_scale_before_attach(scale),
+        }
         if let Some(handle) = handle {
             handle.set_scale(scale)?;
         }
@@ -713,22 +711,22 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
         // The VST3 wrapper queries adjust_size before forwarding onSize. Both callbacks
         // need the current parent DPI so a resize delivered before the poll is interpreted
         // in the new scale and does not replace the saved preference using the old one.
-        let (handle, changed_scale) = {
+        let changed_scale = refresh_parent_scale(&self.runtime, &self.layout);
+        let (handle, parent) = {
             let state = self.runtime.lock();
             let session = state.session.as_ref();
-            let changed_scale = session.and_then(|session| {
-                let parent = session.parent?;
-                let scale = parent.inferred_scale(state.reported_scale)?;
-                self.layout
-                    .update_attached_scale(WindowScale::Parent(scale), parent)
-                    .then_some(scale)
-            });
             (
                 session.and_then(|session| session.handle.clone()),
-                changed_scale,
+                session.and_then(|session| session.parent),
             )
         };
-        let size = self.layout.clamp_host_size(requested_size);
+        // Windows VST3 has already reported the frame it actually applied.
+        // Adjusting it here would claim pixels the host has not allocated.
+        let size = if parent.and_then(GuiParent::dpi_window).is_some() {
+            requested_size
+        } else {
+            self.layout.clamp_host_size(requested_size)
+        };
         let previous_size = self.layout.host_size();
         let size_changed = previous_size.width != size.width || previous_size.height != size.height;
 
@@ -816,17 +814,7 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
                 return Err(PluginError::InvalidState);
             }
         }
-        let mut state = self.runtime.lock();
-        let reported_scale = state.reported_scale;
-        let session = state.session.as_mut().ok_or(PluginError::InvalidState)?;
-        if session.generation != generation {
-            drop(state);
-            drop(parent_lease);
-            return Err(PluginError::InvalidState);
-        }
-        session.parent = Some(parent);
-        session.parent_revision = session.parent_revision.wrapping_add(1);
-        session.frame_sync_queued = false;
+        let reported_scale = self.runtime.lock().reported_scale;
         // An explicit report takes precedence, including 100%, subject to the existing
         // Cubase correction once the HWND is known.
         let scale = match reported_scale {
@@ -836,6 +824,17 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
                 None => WindowScale::Host(self.layout.scale()),
             },
         };
+        let mut state = self.runtime.lock();
+        let session = state.session.as_mut().ok_or(PluginError::InvalidState)?;
+        if session.generation != generation {
+            drop(state);
+            drop(parent_lease);
+            return Err(PluginError::InvalidState);
+        }
+        session.parent = Some(parent);
+        session.parent_revision = session.parent_revision.wrapping_add(1);
+        session.frame_sync_queued = false;
+        session.parent_scale_poll_queued = false;
         self.layout.begin_attachment(scale);
         if let Some(parent_lease) = parent_lease {
             session.parent_lease = Some(parent_lease);
@@ -881,6 +880,7 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
                 {
                     session.visible = true;
                 }
+                observe_parent_scale(&self.runtime, &self.layout);
                 log::debug!("wxp controller: show completed on existing runtime");
                 Ok(())
             }

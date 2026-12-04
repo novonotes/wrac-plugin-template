@@ -35,17 +35,6 @@ enum FrameGoal {
     PreventClipping,
     /// Keep the editor's logical preference when following the parent DPI.
     PreserveLogicalSize,
-    /// The HWND may shrink after the host reports the lower scale.
-    FollowSmallerParent,
-}
-
-pub(super) enum FrameDecision {
-    /// Complete the check with the current geometry.
-    Done,
-    /// Check again after the host has had time to update its native frame.
-    Recheck,
-    /// Ask the host to apply the preferred frame for the active scale.
-    Resize(GuiSize),
 }
 
 struct LayoutState {
@@ -62,6 +51,8 @@ struct LayoutState {
     // rescaling rounded physical integers avoids rounding drift across DPI changes and keeps
     // reopen sizing accurate even when an attached host updates scale without sending set_size.
     preferred_logical_size: LogicalSize<f64>,
+    // An onSize can arrive just before the host declares which DPI it used.
+    preference_before_resize: Option<LogicalSize<f64>>,
     // Scale last negotiated before parent attachment (or confirmed by a subsequent host
     // resize). While attached, a host may report a newer scale without enlarging its parent
     // frame; keeping the minimum clamp anchored to `negotiated_scale.min(scale)` prevents
@@ -116,6 +107,7 @@ impl HostGuiLayout {
                 scale: 1.0,
                 preferred_logical_size: LogicalSize::new(size.width as f64, size.height as f64),
                 negotiated_scale: 1.0,
+                preference_before_resize: None,
             }),
             limits,
             resize_policy,
@@ -164,11 +156,22 @@ impl HostGuiLayout {
             return false;
         }
         if self.dpi_policy.scales_layout_with_host_dpi() {
+            let previous_preference = state.preference_before_resize.take();
+            if parent.dpi_window().is_some()
+                && matches!(scale, WindowScale::Host(_))
+                && let Some(preference) = previous_preference
+                && sizes_within_rounding(
+                    state.frame.size(),
+                    self.preferred_size_at_scale(preference, state.scale),
+                )
+            {
+                // The host applied this view at the new DPI before reporting it.
+                // Keep the logical baseline for the next editor opening.
+                state.preferred_logical_size = preference;
+                state.negotiated_scale = state.scale;
+            }
             state.frame_goal = Some(match scale {
                 WindowScale::Parent(_) => FrameGoal::PreserveLogicalSize,
-                WindowScale::Host(new) if parent.dpi_window().is_some() && new < previous => {
-                    FrameGoal::FollowSmallerParent
-                }
                 WindowScale::Host(_) => FrameGoal::PreventClipping,
             });
         }
@@ -179,29 +182,21 @@ impl HostGuiLayout {
         self.state.lock().frame_goal.is_some()
     }
 
-    /// A completed negotiation is consumed before calling the host. A reentrant
-    /// onSize or another deferred callback cannot issue the same resize again.
-    pub(super) fn reconcile_frame(
-        &self,
-        native: Option<GuiSize>,
-        can_recheck: bool,
-    ) -> FrameDecision {
+    /// Consume pending geometry work before entering the host, even if it refuses.
+    pub(super) fn take_frame_resize(&self) -> Option<GuiSize> {
         let mut state = self.state.lock();
-        let Some(goal) = state.frame_goal else {
-            return FrameDecision::Done;
+        let goal = state.frame_goal.take()?;
+        let preferred = self.preferred_size_at_scale(state.preferred_logical_size, state.scale);
+        let actual = state.frame.size();
+        let needs_resize = match goal {
+            FrameGoal::PreserveLogicalSize => !sizes_within_rounding(actual, preferred),
+            FrameGoal::PreventClipping => {
+                // Hosts may truncate a frame already sized for the new DPI.
+                actual.width < (self.limits.min.width as f64 * state.scale).floor() as u32
+                    || actual.height < (self.limits.min.height as f64 * state.scale).floor() as u32
+            }
         };
-        let preferred = self.preferred_size_at_active_scale(&state);
-        let min = GuiSize {
-            // A host can truncate its scaled frame. The floor avoids treating
-            // this rounding difference as clipping.
-            width: (self.limits.min.width as f64 * state.scale).floor() as u32,
-            height: (self.limits.min.height as f64 * state.scale).floor() as u32,
-        };
-        let decision = frame_decision(goal, &state.frame, preferred, min, native, can_recheck);
-        if !matches!(decision, FrameDecision::Recheck) {
-            state.frame_goal = None;
-        }
-        decision
+        needs_resize.then_some(preferred)
     }
 
     /// Asks the host for `size` and returns the host size that is in effect afterwards.
@@ -271,18 +266,18 @@ impl HostGuiLayout {
     fn prepare_size_proposal(&self, state: &mut LayoutState) {
         state.negotiated_scale = state.scale;
         state.frame_goal = None;
+        state.preference_before_resize = None;
         let size = if self.dpi_policy.scales_layout_with_host_dpi() {
-            self.preferred_size_at_active_scale(state)
+            self.preferred_size_at_scale(state.preferred_logical_size, state.scale)
         } else {
             state.frame.size()
         };
         state.frame = HostFrame::Proposed(size);
     }
 
-    fn preferred_size_at_active_scale(&self, state: &LayoutState) -> GuiSize {
-        let scale = state.scale;
+    fn preferred_size_at_scale(&self, logical_size: LogicalSize<f64>, scale: f64) -> GuiSize {
         let dpi = DpiConverter::with_policy(scale, self.dpi_policy);
-        let scaled = dpi.logical_size_to_gui(state.preferred_logical_size);
+        let scaled = dpi.logical_size_to_gui(logical_size);
         let limits = GuiSizeLimits {
             min: self.scale_layout_size(self.limits.min, scale),
             max: self.scale_layout_size(self.limits.max, scale),
@@ -319,20 +314,27 @@ impl HostGuiLayout {
         let size_changed = previous.width != size.width || previous.height != size.height;
         if size_changed && self.dpi_policy.scales_layout_with_host_dpi() {
             let scale = state.scale;
+            let min_at_scale = self.scale_layout_size(self.limits.min, scale);
+            let fits = size.width >= min_at_scale.width && size.height >= min_at_scale.height;
             // During a DPI transition, a host that confirms the scaled preference can
             // round differently. Retain the logical baseline so monitor moves do not
             // accumulate rounding error or change the size at the original DPI.
             let confirms_scaled_preference = state.negotiated_scale != scale
-                && sizes_within_rounding(size, self.preferred_size_at_active_scale(&state));
-            if !confirms_scaled_preference {
+                && sizes_within_rounding(
+                    size,
+                    self.preferred_size_at_scale(state.preferred_logical_size, scale),
+                );
+            // The VST3 host can still be using the opening rectangle it read
+            // at the previous DPI. Keep the pending target when that frame would clip.
+            if !confirms_scaled_preference && (fits || state.frame_goal.is_none()) {
                 let dpi = DpiConverter::with_policy(scale, self.dpi_policy);
+                state.preference_before_resize = Some(state.preferred_logical_size);
                 state.preferred_logical_size = dpi.gui_size_to_logical(size);
             }
             // Once the host actually delivers a frame at least as large as the new scale's
             // minimum, promote `negotiated_scale` so subsequent resizes enforce the scaled
             // minimum as well.
-            let min_at_scale = self.scale_layout_size(self.limits.min, scale);
-            if size.width >= min_at_scale.width && size.height >= min_at_scale.height {
+            if fits {
                 state.negotiated_scale = scale;
             }
         }
@@ -347,53 +349,6 @@ impl HostGuiLayout {
     pub(super) fn resize_hints(&self) -> GuiResizeHints {
         self.resize_policy.resize_hints()
     }
-}
-
-fn frame_decision(
-    goal: FrameGoal,
-    frame: &HostFrame,
-    preferred: GuiSize,
-    min: GuiSize,
-    native: Option<GuiSize>,
-    can_recheck: bool,
-) -> FrameDecision {
-    let child = frame.size();
-    let parent = native.unwrap_or(child);
-    let fits = |size: GuiSize| size.width >= min.width && size.height >= min.height;
-    let child_at_preference = sizes_within_rounding(child, preferred);
-    let parent_clips_child = parent.width.saturating_add(1) < child.width
-        || parent.height.saturating_add(1) < child.height;
-    match goal {
-        FrameGoal::PreserveLogicalSize => {
-            if !child_at_preference {
-                return FrameDecision::Resize(preferred);
-            }
-            // Some hosts pass a container larger than the editor. Once the
-            // child has the intended size, only a clipping parent needs action.
-            if parent_clips_child {
-                // onSize can finish before the host sizes its HWND.
-                return if can_recheck && matches!(frame, HostFrame::Confirmed(_)) {
-                    FrameDecision::Recheck
-                } else {
-                    FrameDecision::Resize(preferred)
-                };
-            }
-        }
-        FrameGoal::FollowSmallerParent | FrameGoal::PreventClipping => {
-            if !fits(child) || !fits(parent) {
-                return FrameDecision::Resize(preferred);
-            }
-            if matches!(goal, FrameGoal::FollowSmallerParent) {
-                if parent_clips_child {
-                    return FrameDecision::Resize(preferred);
-                }
-                if can_recheck && !child_at_preference {
-                    return FrameDecision::Recheck;
-                }
-            }
-        }
-    }
-    FrameDecision::Done
 }
 
 fn sizes_within_rounding(a: GuiSize, b: GuiSize) -> bool {

@@ -1,4 +1,4 @@
-use super::resize::{FrameDecision, GuiResizePolicy};
+use super::resize::GuiResizePolicy;
 use super::*;
 use crate::dpi::GuiDpiPolicy;
 use crate::runtime::WxpGuiRuntime;
@@ -129,8 +129,8 @@ fn begin_inferred_attachment(controller: &WxpGuiController, scale: f64) {
     session.frame_sync_queued = true;
 }
 
-fn dispatch_frame_resize(layout: &HostGuiLayout, frame: GuiSize) -> PluginResult<()> {
-    if let FrameDecision::Resize(size) = layout.reconcile_frame(Some(frame), false) {
+fn dispatch_frame_resize(layout: &HostGuiLayout) -> PluginResult<()> {
+    if let Some(size) = layout.take_frame_resize() {
         layout.request_host_resize(size, |_| Ok(()))?;
     }
     Ok(())
@@ -145,8 +145,8 @@ fn same_scale_report_before_deferred_frame_check_keeps_pending_resize() {
     controller.set_scale(1.25).unwrap();
     assert_eq!(controller.runtime.lock().reported_scale, Some(1.25));
 
-    dispatch_frame_resize(&controller.layout, initial).unwrap();
-    dispatch_frame_resize(&controller.layout, initial).unwrap();
+    dispatch_frame_resize(&controller.layout).unwrap();
+    dispatch_frame_resize(&controller.layout).unwrap();
     assert_eq!(*host.requests.lock(), [(800, 450)]);
     assert_eq!(dimensions(controller.get_size().unwrap()), (800, 450));
 }
@@ -155,7 +155,6 @@ fn same_scale_report_before_deferred_frame_check_keeps_pending_resize() {
 fn skips_resize_when_host_confirms_frame_during_scale_handoff() {
     for report_first in [true, false] {
         let (controller, host) = inferred_attachment_controller(ResizeResponse::Accept);
-        let initial = controller.get_size().unwrap();
         begin_inferred_attachment(&controller, 1.25);
         if report_first {
             controller.set_scale(1.25).unwrap();
@@ -166,32 +165,27 @@ fn skips_resize_when_host_confirms_frame_during_scale_handoff() {
             controller.set_scale(1.25).unwrap();
         }
 
-        // The native parent can lag behind onSize. Give it time to settle.
-        assert!(matches!(
-            controller.layout.reconcile_frame(Some(initial), true),
-            FrameDecision::Recheck
-        ));
-        dispatch_frame_resize(&controller.layout, applied).unwrap();
+        dispatch_frame_resize(&controller.layout).unwrap();
         assert!(host.requests.lock().is_empty());
         assert_eq!(dimensions(controller.get_size().unwrap()), (800, 450));
     }
 }
 
 #[test]
-fn keeps_host_container_larger_than_an_already_sized_editor() {
+fn host_resize_before_scale_report_preserves_logical_baseline() {
     let (controller, host) = inferred_attachment_controller(ResizeResponse::Accept);
-    begin_inferred_attachment(&controller, 1.25);
-    controller.set_size(size(800, 450)).unwrap();
+    controller.set_scale(1.0).unwrap();
+    controller.runtime.lock().session.as_mut().unwrap().parent = Some(WINDOWS_PARENT);
+    controller.layout.begin_attachment(WindowScale::Host(1.0));
 
-    assert!(matches!(
-        controller
-            .layout
-            .reconcile_frame(Some(size(960, 600)), true),
-        FrameDecision::Done
-    ));
-    dispatch_frame_resize(&controller.layout, size(960, 600)).unwrap();
+    controller.set_size(size(960, 540)).unwrap();
+    controller.set_size(size(960, 540)).unwrap();
+    controller.set_scale(1.5).unwrap();
+    dispatch_frame_resize(&controller.layout).unwrap();
     assert!(host.requests.lock().is_empty());
-    assert_eq!(dimensions(controller.get_size().unwrap()), (800, 450));
+
+    controller.create(default_gui_configuration()).unwrap();
+    assert_eq!(dimensions(controller.get_size().unwrap()), (960, 540));
 }
 
 #[test]
@@ -201,14 +195,14 @@ fn rejected_frame_resize_is_not_requeued_until_effective_scale_changes() {
     begin_inferred_attachment(&controller, 1.25);
     controller.set_size(initial).unwrap();
 
-    assert!(dispatch_frame_resize(&controller.layout, initial).is_err());
+    assert!(dispatch_frame_resize(&controller.layout).is_err());
     controller.set_scale(1.25).unwrap();
-    dispatch_frame_resize(&controller.layout, initial).unwrap();
+    dispatch_frame_resize(&controller.layout).unwrap();
     assert_eq!(*host.requests.lock(), [(800, 450)]);
     assert_eq!(dimensions(controller.get_size().unwrap()), (640, 360));
 
     controller.set_scale(1.5).unwrap();
-    assert!(dispatch_frame_resize(&controller.layout, initial).is_err());
+    assert!(dispatch_frame_resize(&controller.layout).is_err());
     assert_eq!(*host.requests.lock(), [(800, 450), (960, 540)]);
 }
 
@@ -220,7 +214,7 @@ fn explicit_one_hundred_percent_supersedes_different_parent_dpi() {
     controller.set_scale(1.0).unwrap();
     controller.set_size(initial).unwrap();
 
-    dispatch_frame_resize(&controller.layout, initial).unwrap();
+    dispatch_frame_resize(&controller.layout).unwrap();
     assert!(host.requests.lock().is_empty());
     assert_eq!(controller.layout.scale(), 1.0);
     assert!(
@@ -238,52 +232,43 @@ fn requests_resize_when_scale_changes_after_the_host_reads_the_initial_size() {
     controller.runtime.lock().session.as_mut().unwrap().parent = Some(WINDOWS_PARENT);
     let layout = &controller.layout;
     layout.begin_attachment(WindowScale::Host(1.5));
-    // The child's clamped onSize can look correct while the HWND is still at 100%.
+    // The wrapper still holds the rectangle offered before the scale report.
     controller.set_size(initial).unwrap();
-    dispatch_frame_resize(layout, initial).unwrap();
-    assert_eq!(*host.requests.lock(), [(960, 480)]);
+    assert_eq!(dimensions(controller.get_size().unwrap()), (640, 360));
+    dispatch_frame_resize(layout).unwrap();
+    assert_eq!(*host.requests.lock(), [(960, 540)]);
 }
 
 #[test]
-fn requests_preferred_size_when_dpi_decrease_shrinks_only_the_native_frame() {
+fn accepts_host_size_after_reported_dpi_decreases() {
     let (controller, host) = inferred_attachment_controller(ResizeResponse::Accept);
     let layout = &controller.layout;
     layout.set_scale_before_attach(2.0);
     begin_inferred_attachment(&controller, 2.0);
-    let old_frame = layout.host_size();
+    controller.set_scale(2.0).unwrap();
+    controller.set_size(size(1280, 720)).unwrap();
     controller.set_scale(1.0).unwrap();
-
-    assert!(matches!(
-        layout.reconcile_frame(Some(old_frame), true),
-        FrameDecision::Recheck
-    ));
-    dispatch_frame_resize(layout, size(632, 356)).unwrap();
-    assert_eq!(*host.requests.lock(), [(640, 360)]);
+    controller.set_size(size(640, 360)).unwrap();
+    dispatch_frame_resize(layout).unwrap();
+    assert!(host.requests.lock().is_empty());
+    assert_eq!(dimensions(controller.get_size().unwrap()), (640, 360));
 }
 
 #[test]
 fn reconciles_preferred_size_at_parent_dpi_on_first_attach_and_reopen() {
     let layout = test_layout(GuiDpiPolicy::Windows);
-    let initial = layout.host_size();
     layout.begin_attachment(WindowScale::Parent(1.25));
     // This default is above the minimum. The preference still follows the native DPI.
-    let FrameDecision::Resize(preferred) = layout.reconcile_frame(Some(initial), false) else {
-        panic!("expected the first frame to follow parent DPI");
-    };
+    let preferred = layout.take_frame_resize().unwrap();
     assert_eq!(dimensions(preferred), (750, 500));
     layout.store_accepted_size(preferred);
     layout.prepare_for_new_session();
     layout.begin_attachment(WindowScale::Parent(1.25));
-    assert!(matches!(
-        layout.reconcile_frame(Some(preferred), false),
-        FrameDecision::Done
-    ));
+    assert!(layout.take_frame_resize().is_none());
 
     layout.prepare_for_new_session();
     layout.begin_attachment(WindowScale::Parent(1.0));
-    let FrameDecision::Resize(reopened) = layout.reconcile_frame(Some(preferred), false) else {
-        panic!("expected the reopened frame to follow parent DPI");
-    };
+    let reopened = layout.take_frame_resize().unwrap();
     assert_eq!(dimensions(reopened), (600, 400));
 }
 
@@ -297,10 +282,7 @@ fn preserves_preference_when_host_truncates_resize_at_new_dpi_before_poll() {
     layout.update_attached_scale(WindowScale::Parent(1.25), WINDOWS_PARENT);
     let accepted = layout.clamp_host_size(adjusted);
     layout.store_accepted_size(accepted);
-    assert!(matches!(
-        layout.reconcile_frame(Some(accepted), false),
-        FrameDecision::Done
-    ));
+    assert!(layout.take_frame_resize().is_none());
 
     layout.update_attached_scale(WindowScale::Parent(1.0), WINDOWS_PARENT);
     layout.prepare_for_new_session();
@@ -336,10 +318,7 @@ fn tolerates_host_truncating_the_scaled_frame_before_reporting_scale() {
     });
     layout.begin_attachment(WindowScale::Host(1.5));
 
-    assert!(matches!(
-        layout.reconcile_frame(Some(layout.host_size()), false),
-        FrameDecision::Done
-    ));
+    assert!(layout.take_frame_resize().is_none());
 }
 
 #[test]
@@ -347,10 +326,7 @@ fn never_requests_attached_scale_resize_on_macos_or_linux() {
     for policy in [GuiDpiPolicy::Macos, GuiDpiPolicy::Linux] {
         let layout = test_layout(policy);
         layout.begin_attachment(WindowScale::Host(2.0));
-        assert!(matches!(
-            layout.reconcile_frame(Some(size(300, 200)), false),
-            FrameDecision::Done
-        ));
+        assert!(layout.take_frame_resize().is_none());
     }
 }
 
