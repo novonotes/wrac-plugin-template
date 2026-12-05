@@ -15,8 +15,8 @@ resolver = "2"
 
 [workspace.dependencies]
 clap-sys = "0.5.0"
-novonotes_run_loop = { git = "https://github.com/novonotes/wxp.git", package = "novonotes_run_loop", rev = "a859da64e6943c571be8cd22bfd308d0de5900c2" }
-run_loop_timer = { git = "https://github.com/novonotes/wxp.git", package = "run_loop_timer", rev = "a859da64e6943c571be8cd22bfd308d0de5900c2" }
+novonotes_run_loop = { git = "https://github.com/novonotes/wxp.git", package = "novonotes_run_loop", rev = "33b4d27461f5f7542fa4b819e4d2c55a5f5d4e60" }
+run_loop_timer = { git = "https://github.com/novonotes/wxp.git", package = "run_loop_timer", rev = "33b4d27461f5f7542fa4b819e4d2c55a5f5d4e60" }
 wrac_clap_adapter = { path = "crates/wrac_clap_adapter" }
 wrac_build_ops = { path = "crates/wrac_build_ops" }
 wrac_manifest = { path = "crates/wrac_manifest" }
@@ -24,4 +24,4 @@ wrac_host_context = { path = "crates/wrac_host_context" }
 wrac_log = { path = "crates/wrac_log" }
 wrac_wxp_gui = { path = "crates/wrac_wxp_gui" }
 xtask_workflow = { path = "crates/xtask_workflow" }
-wxp = { git = "https://github.com/novonotes/wxp.git", rev = "a859da64e6943c571be8cd22bfd308d0de5900c2" }
+wxp = { git = "https://github.com/novonotes/wxp.git", rev = "33b4d27461f5f7542fa4b819e4d2c55a5f5d4e60" }
