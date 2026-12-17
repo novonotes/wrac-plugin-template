@@ -3141,6 +3141,7 @@ name = "wrac_host_context"
 version = "0.1.0"
 dependencies = [
  "plist",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

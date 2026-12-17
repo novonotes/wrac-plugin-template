@@ -10,5 +10,8 @@ publish = false
 [dependencies]
 plist = "1.9.0"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
+
 [lints.rust]
 unreachable_pub = "deny"
