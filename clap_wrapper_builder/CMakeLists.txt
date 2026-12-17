@@ -219,7 +219,7 @@ if(MSVC)
       # Rust staticlibs do not carry native system-library dependencies into
       # the final wrapper link, so keep the common Windows runtime deps explicit.
       # Host detection reads the running executable's version via version.lib.
-      INTERFACE_LINK_LIBRARIES "ntdll.lib;ws2_32.lib;userenv.lib;bcrypt.lib;runtimeobject.lib;psapi.lib;version.lib"
+      INTERFACE_LINK_LIBRARIES "ntdll.lib;ws2_32.lib;userenv.lib;runtimeobject.lib;version.lib"
   )
 endif()
 
