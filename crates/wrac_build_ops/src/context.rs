@@ -28,6 +28,7 @@ pub struct WracContext {
     pub output_language: XtaskOutputLanguage,
     pub(crate) metadata: PluginMetadata,
     pub(crate) cargo_features: Vec<String>,
+    pub(crate) wrapper_link_libraries: Vec<String>,
 }
 
 impl WracContext {
@@ -65,6 +66,7 @@ impl WracContext {
             output_language: config.output_language,
             metadata,
             cargo_features: Vec::new(),
+            wrapper_link_libraries: Vec::new(),
         })
     }
 
@@ -75,6 +77,17 @@ impl WracContext {
     /// static library see the same variant as the CLAP bundle.
     pub fn with_cargo_features(mut self, features: Vec<String>) -> Self {
         self.cargo_features = features;
+        self
+    }
+
+    /// Sets the extra native libraries needed by this plugin's Rust static library.
+    ///
+    /// Supply CMake link items for the current platform, for example
+    /// `vec!["-framework CoreMIDI".into()]` on macOS or `vec!["winmm.lib".into()]`
+    /// on Windows. Semicolons separate items in CMake. All wrappers built from
+    /// this context inherit the list. Cargo links the CLAP library separately.
+    pub fn with_wrapper_link_libraries(mut self, libraries: Vec<String>) -> Self {
+        self.wrapper_link_libraries = libraries;
         self
     }
 
