@@ -218,7 +218,8 @@ if(MSVC)
   set_target_properties(${PLUGIN_NAME_SAFE}_impl PROPERTIES
       # Rust staticlibs do not carry native system-library dependencies into
       # the final wrapper link, so keep the common Windows runtime deps explicit.
-      INTERFACE_LINK_LIBRARIES "ntdll.lib;ws2_32.lib;userenv.lib;runtimeobject.lib"
+      # Host detection reads the running executable's version via version.lib.
+      INTERFACE_LINK_LIBRARIES "ntdll.lib;ws2_32.lib;userenv.lib;runtimeobject.lib;version.lib"
   )
 endif()
 

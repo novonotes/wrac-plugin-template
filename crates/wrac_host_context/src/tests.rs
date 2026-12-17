@@ -1,6 +1,5 @@
 use super::*;
-// Only the macOS host tables exercise wrapper-reported host names.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::identity::host_from_wrapper_if_needed;
 
 #[test]
@@ -136,6 +135,25 @@ fn host_identifier_can_arrive_after_initial_detection() {
     );
     writer.set(Some("com.apple.garageband".into()));
     assert_eq!(validator.host().family, HostFamily::AppleAuval);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn studio_pro_preserves_the_studio_one_family_and_process_version() {
+    let mut detected =
+        detect_host_from_path(r"C:\Program Files\Fender\Studio Pro 8\Studio Pro.exe");
+    assert_eq!(detected.family, HostFamily::StudioOne);
+    assert_eq!(detected.display_name, "Fender Studio Pro");
+    detected.version = Some(HostVersion::major_minor(8, 1));
+    let resolved = host_from_wrapper_if_needed(
+        detected,
+        PluginFormat::Vst3,
+        Some("Studio Pro (CLAP-as-VST3)"),
+    );
+    assert_eq!(resolved.version, Some(HostVersion::major_minor(8, 1)));
+    assert_eq!(resolved.display_name, "Fender Studio Pro");
+    let helper = detect_host_from_path(r"C:\Program Files\Fender\Studio Pro 8\helper.exe");
+    assert_eq!(helper.family, HostFamily::Unknown);
 }
 
 #[cfg(target_os = "windows")]

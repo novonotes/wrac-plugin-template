@@ -12,6 +12,8 @@ use std::ffi::CStr;
 
 mod context;
 mod identity;
+#[cfg(target_os = "windows")]
+mod windows;
 pub use context::{AuHostIdentifierWriter, HostContext};
 
 /// Operating-system context captured outside the plugin entry DSO lifecycle.
@@ -175,7 +177,18 @@ struct HostMatch {
 
 pub fn detect_host() -> DetectedHost {
     let process_path = host_process_path();
-    detect_host_from_path(&process_path)
+    let detected = detect_host_from_path(&process_path);
+    // Only inspect the running executable. Path-based detection is also used for
+    // wrapper-supplied names and must never open a file on their behalf.
+    #[cfg(target_os = "windows")]
+    if detected.process_name.eq_ignore_ascii_case(STUDIO_PRO_EXE) {
+        static VERSION: OnceLock<Option<HostVersion>> = OnceLock::new();
+        return DetectedHost {
+            version: *VERSION.get_or_init(|| windows::file_version(&process_path)),
+            ..detected
+        };
+    }
+    detected
 }
 
 pub fn detect_host_from_path(process_path: &str) -> DetectedHost {
@@ -624,7 +637,18 @@ fn detect_cubase_macos(host_path: &str, host_filename: &str) -> Option<HostMatch
 }
 
 #[cfg(target_os = "windows")]
+const STUDIO_PRO_EXE: &str = "Studio Pro.exe";
+
+#[cfg(target_os = "windows")]
 fn detect_host_windows(host_path: &str, host_filename: &str) -> Option<HostMatch> {
+    // Fender renamed Studio One. Keep the family stable for host-specific
+    // behavior, but distinguish the new name in diagnostic reports.
+    if host_filename.eq_ignore_ascii_case(STUDIO_PRO_EXE)
+        || host_filename.eq_ignore_ascii_case("Studio Pro")
+        || host_filename.eq_ignore_ascii_case("Fender Studio Pro")
+    {
+        return Some(host(HostFamily::StudioOne, "Fender Studio Pro", None));
+    }
     if contains_ignore_case(host_filename, "Live 6") {
         return Some(host(
             HostFamily::AbletonLive,
