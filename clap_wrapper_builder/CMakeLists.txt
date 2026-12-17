@@ -23,6 +23,11 @@ project(clap_wrapper_builder)
 #                                       are appended. Required so the released
 #                                       identity never follows name changes.
 #
+#   Linking (optional)
+#     CLAP_WRAPPER_BUILDER_EXTRA_LINK_LIBRARIES
+#                                       CMake list of additional link items
+#                                       required by the static library.
+#
 #   Naming / metadata (optional)
 #     CLAP_WRAPPER_BUILDER_TARGET_NAME      Internal CMake target name. Defaults
 #                                           to the derived plugin name.
@@ -96,6 +101,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # Receive the static library path as a cache variable
 set(CLAP_WRAPPER_BUILDER_TARGET_LIB "" CACHE FILEPATH "Path to the static library to wrap")
+set(CLAP_WRAPPER_BUILDER_EXTRA_LINK_LIBRARIES "" CACHE STRING "Additional native libraries required by the wrapped library")
 set(CLAP_WRAPPER_BUILDER_TARGET_NAME "" CACHE STRING "Internal CMake target name for the wrapper")
 set(CLAP_WRAPPER_BUILDER_OUTPUT_NAME "" CACHE STRING "Output plugin display/bundle name")
 set(CLAP_WRAPPER_BUILDER_BUNDLE_IDENTIFIER "" CACHE STRING "macOS bundle ID prefix for wrapper formats")
@@ -232,6 +238,13 @@ if(UNIX AND NOT APPLE)
       INTERFACE_LINK_LIBRARIES PkgConfig::LINUX_PLUGIN_DEPS
   )
 endif()
+
+# Keep plugin-specific dependencies on the imported library so every wrapper
+# inherits them alongside the platform defaults, without affecting SDK targets.
+set_property(TARGET ${PLUGIN_NAME_SAFE}_impl APPEND PROPERTY
+    INTERFACE_LINK_LIBRARIES "${CLAP_WRAPPER_BUILDER_EXTRA_LINK_LIBRARIES}"
+)
+
 # Generate the source file for the CLAP entry point.
 # The CLAP entry point itself is provided by the plugin binary and lives
 # inside CLAP_WRAPPER_BUILDER_TARGET_LIB. Calling get_clap_entry() from here

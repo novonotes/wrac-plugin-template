@@ -393,6 +393,15 @@ fn configure_wrapper_with_options(
     args.push(ctx.wrapper_dir.as_os_str().to_owned());
     push_cmake_arg(&mut args, "-B");
     args.push(build_dir.as_os_str().to_owned());
+    // Pass even an empty list so removing a dependency invalidates the configure
+    // stamp and clears the previous value in an existing CMake build tree.
+    push_cmake_arg(
+        &mut args,
+        format!(
+            "-DCLAP_WRAPPER_BUILDER_EXTRA_LINK_LIBRARIES:STRING={}",
+            ctx.wrapper_link_libraries.join(";")
+        ),
+    );
     // Build the wrapper directly from the Rust staticlib. Locating a pre-built CLAP bundle
     // instead would tie reproducibility to clean/install ordering and stale artifacts.
     // Pass the same stage path that xtask uses for downstream validation checks.
