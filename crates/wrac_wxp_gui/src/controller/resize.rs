@@ -9,6 +9,13 @@ use crate::dpi::{DpiConverter, GuiDpiPolicy};
 use super::GuiSizeLimits;
 use super::scale::{GuiParent, WindowScale};
 
+/// Upper bound in host pixels for automatic requests only. The editor minimum
+/// takes precedence if the available space is too small.
+pub(super) enum FrameBound {
+    Unbounded,
+    Fit(GuiSize),
+}
+
 #[derive(Clone, Copy)]
 enum FrameGoal {
     /// Keep a usable host frame after a late scale report. Ableton Live can send
@@ -169,7 +176,7 @@ impl HostGuiLayout {
     }
 
     /// Consume pending geometry work before entering the host, even if it refuses.
-    pub(super) fn take_frame_resize(&self, live_work_area: Option<GuiSize>) -> Option<GuiSize> {
+    pub(super) fn take_frame_resize(&self, bound: FrameBound) -> Option<GuiSize> {
         let mut state = self.state.lock();
         let goal = state.frame_goal.take()?;
         let preferred = self.preferred_size_at_scale(state.preferred_logical_size, state.scale);
@@ -182,28 +189,14 @@ impl HostGuiLayout {
                     || actual.height < (self.limits.min.height as f64 * state.scale).floor() as u32
             }
         };
-        let Some(area) = live_work_area else {
+        let FrameBound::Fit(limit) = bound else {
             return needs_resize.then_some(preferred);
         };
-        // Live's floating window needs space for both borders and the title bar
-        // (about 16 x 40 logical pixels in total). Only cap automatic proposals,
-        // never user resizes. An editor's minimum still wins on a tiny screen.
-        let chrome = self.scale_layout_size(
-            GuiSize {
-                width: 16,
-                height: 40,
-            },
-            state.scale,
-        );
         let min = self.scaled_limits(state.scale).min;
         let target = if needs_resize { preferred } else { actual };
         let fitted = GuiSize {
-            width: target
-                .width
-                .min(area.width.saturating_sub(chrome.width).max(min.width)),
-            height: target
-                .height
-                .min(area.height.saturating_sub(chrome.height).max(min.height)),
+            width: target.width.min(limit.width.max(min.width)),
+            height: target.height.min(limit.height.max(min.height)),
         };
         (actual.width != fitted.width || actual.height != fitted.height).then_some(fitted)
     }
@@ -337,6 +330,9 @@ impl HostGuiLayout {
             // onSize can deliver an unconstrained frame. Mirror it to the child, but
             // keep a supported logical preference for reopening and future DPI changes.
             state.preference_before_resize = Some(state.preferred_logical_size);
+            // A fitted frame becomes the instance's preference too. Reopening
+            // should keep the last usable size, even on a larger monitor, until
+            // the user chooses a different size.
             if fits && !confirms_scaled_preference {
                 let dpi = DpiConverter::with_policy(scale, self.dpi_policy);
                 state.preferred_logical_size = dpi.gui_size_to_logical(size);

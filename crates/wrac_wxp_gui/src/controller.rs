@@ -12,13 +12,15 @@ use wrac_clap_adapter::interface::{
     PluginGuiApiSupportExtension, PluginGuiExtension, PluginGuiMainThreadExtension,
     PluginGuiQueryExtension, PluginResult,
 };
-use wrac_host_context::{HostContext, HostFamily, PluginFormat};
+use wrac_host_context::{HostContext, PluginFormat};
 
 mod defaults;
+mod host;
 mod resize;
 mod scale;
 
 use self::defaults::{default_gui_api, default_gui_configuration};
+use self::host::HostPolicy;
 use self::resize::HostGuiLayout;
 pub use self::resize::WxpGuiResizeHandle;
 use self::scale::{
@@ -49,10 +51,11 @@ pub struct WxpGuiController {
     factory: Arc<dyn WxpGuiFactory>,
     layout: Arc<HostGuiLayout>,
     runtime: Arc<Mutex<GuiRuntimeState>>,
-    host_context: HostContext,
+    plugin_format: PluginFormat,
 }
 
 struct GuiRuntimeState {
+    host_policy: HostPolicy,
     session: Option<GuiSession>,
     // The host can report a scale before attachment and keep it across editor reopens.
     // Keep the report separate from the applied layout scale so an explicit 100%
@@ -121,6 +124,7 @@ impl WxpGuiController {
             factory: Arc::new(factory),
             layout: resize_handle.layout.clone(),
             runtime: Arc::new(Mutex::new(GuiRuntimeState {
+                host_policy: HostPolicy::new(&host_context),
                 session: None,
                 reported_scale: None,
                 generation: 0,
@@ -130,7 +134,7 @@ impl WxpGuiController {
                 pending_creation_generation: None,
                 destroy_requested_while_creating: false,
             })),
-            host_context,
+            plugin_format: host_context.plugin_format,
         }
     }
 
@@ -157,29 +161,6 @@ impl WxpGuiController {
         log::debug!("wxp controller: destroy_gui_session completed");
     }
 
-    fn should_async_resync_bounds_after_set_size(&self) -> bool {
-        is_cubase_vst3(&self.host_context)
-    }
-
-    fn correct_host_scale(&self, scale: f64, parent: Option<StoredParentWindow>) -> f64 {
-        if self.host_context.plugin_format != PluginFormat::Vst3
-            || !matches!(
-                self.host_context.host().family,
-                HostFamily::SteinbergCubase | HostFamily::FlStudio
-            )
-        {
-            return scale;
-        }
-        // Cubase 10 can round fractional scales and FL Studio can keep reporting
-        // the startup scale after a Windows display change. WebView2 follows the
-        // parent HWND, so use its effective DPI once the editor is attached.
-        let corrected = parent.and_then(native_scale_for_parent).unwrap_or(scale);
-        if (corrected - scale).abs() > f64::EPSILON {
-            log::info!("wxp controller: corrected VST3 host scale from {scale} to {corrected}");
-        }
-        corrected
-    }
-
     fn note_runtime_destroyed(&self) {
         self.runtime.lock().last_runtime_destroyed_at = Some(Instant::now());
     }
@@ -192,11 +173,6 @@ impl WxpGuiController {
             generation,
         )
     }
-}
-
-fn is_cubase_vst3(host_context: &HostContext) -> bool {
-    host_context.host().family == HostFamily::SteinbergCubase
-        && host_context.plugin_format == PluginFormat::Vst3
 }
 
 fn schedule_runtime_creation(
@@ -683,16 +659,17 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
         if !scale.is_finite() || scale <= 0.0 {
             return Err(PluginError::Message("invalid GUI scale".into()));
         }
-        let (handle, parent) = {
+        let (handle, parent, policy) = {
             let mut state = self.runtime.lock();
             state.reported_scale = Some(scale);
             let session = state.session.as_ref();
             (
                 session.and_then(|session| session.handle.clone()),
                 session.and_then(|session| session.parent),
+                state.host_policy,
             )
         };
-        let scale = self.correct_host_scale(scale, parent.and_then(GuiParent::dpi_window));
+        let scale = policy.correct_scale(scale, parent.and_then(GuiParent::dpi_window));
         match parent {
             Some(parent) => {
                 self.layout
@@ -714,12 +691,13 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
         // onSize can arrive before the DPI poll. Interpret the applied rectangle
         // at the current DPI so it cannot replace the saved preference at the old scale.
         let changed_scale = refresh_parent_scale(&self.runtime, &self.layout);
-        let (handle, parent) = {
+        let (handle, parent, policy) = {
             let state = self.runtime.lock();
             let session = state.session.as_ref();
             (
                 session.and_then(|session| session.handle.clone()),
                 session.and_then(|session| session.parent),
+                state.host_policy,
             )
         };
         // Windows VST3 has already reported the frame it actually applied.
@@ -745,7 +723,7 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
             if size_changed {
                 handle.set_size(size)?;
             }
-            if self.should_async_resync_bounds_after_set_size() {
+            if matches!(policy, HostPolicy::CubaseVst3) {
                 // Cubase 10 on macOS can resize the host-owned editor window after
                 // delivering `set_size`, leaving the embedded child view one geometry
                 // step behind. Re-posting the latest accepted size lets the host finish
@@ -767,7 +745,7 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
 
     fn set_parent(&self, window: HostWindow) -> PluginResult<()> {
         log::debug!("wxp controller: set_parent called");
-        let parent = GuiParent::new(window, &self.host_context);
+        let parent = GuiParent::new(window, self.plugin_format);
         let (generation, needs_parent_lease) = {
             let state = self.runtime.lock();
             let session = state.session.as_ref().ok_or(PluginError::InvalidState)?;
@@ -817,11 +795,14 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
                 return Err(PluginError::InvalidState);
             }
         }
-        let reported_scale = self.runtime.lock().reported_scale;
+        let (reported_scale, policy) = {
+            let state = self.runtime.lock();
+            (state.reported_scale, state.host_policy)
+        };
         // An explicit report takes precedence, including 100%, subject to the existing
         // host-specific correction once the HWND is known.
         let scale = match reported_scale {
-            Some(scale) => WindowScale::Host(self.correct_host_scale(scale, parent.dpi_window())),
+            Some(scale) => WindowScale::Host(policy.correct_scale(scale, parent.dpi_window())),
             None => match parent.inferred_scale(reported_scale) {
                 Some(scale) => WindowScale::Parent(scale),
                 None => WindowScale::Host(self.layout.scale()),

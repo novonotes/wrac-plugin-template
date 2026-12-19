@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use novonotes_run_loop::{RunLoop, RunLoopLocal};
 use parking_lot::Mutex;
-use wrac_clap_adapter::interface::{GuiSize, HostWindow, PluginError};
-use wrac_host_context::{HostContext, HostFamily, PluginFormat};
+use wrac_clap_adapter::interface::{HostWindow, PluginError};
+use wrac_host_context::PluginFormat;
 
 use super::{GuiRuntimeState, GuiSession, HostGuiLayout};
 use crate::window::StoredParentWindow;
@@ -15,64 +15,29 @@ use crate::window::StoredParentWindow;
 pub(super) enum GuiParent {
     HostManaged(StoredParentWindow),
     WindowsVst3(StoredParentWindow),
-    LiveWindowsVst3(StoredParentWindow),
 }
 
 impl GuiParent {
-    pub(super) fn new(window: HostWindow, context: &HostContext) -> Self {
+    pub(super) fn new(window: HostWindow, plugin_format: PluginFormat) -> Self {
         let window = StoredParentWindow::from_host_window(window);
-        if !cfg!(windows) || context.plugin_format != PluginFormat::Vst3 {
-            Self::HostManaged(window)
-        } else if context.host().family == HostFamily::AbletonLive {
-            Self::LiveWindowsVst3(window)
-        } else {
+        if cfg!(windows) && plugin_format == PluginFormat::Vst3 {
             Self::WindowsVst3(window)
+        } else {
+            Self::HostManaged(window)
         }
     }
 
     pub(super) fn window(self) -> StoredParentWindow {
         match self {
-            Self::HostManaged(window)
-            | Self::WindowsVst3(window)
-            | Self::LiveWindowsVst3(window) => window,
+            Self::HostManaged(window) | Self::WindowsVst3(window) => window,
         }
     }
 
     pub(super) fn dpi_window(self) -> Option<StoredParentWindow> {
         match self {
-            Self::WindowsVst3(window) | Self::LiveWindowsVst3(window) => Some(window),
+            Self::WindowsVst3(window) => Some(window),
             Self::HostManaged(_) => None,
         }
-    }
-
-    /// Live can accept a frame larger than the desktop while clipping its child.
-    /// Query the monitor of the editor, which may differ from the main DAW window.
-    #[cfg(windows)]
-    fn live_work_area(self) -> Option<GuiSize> {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-        };
-
-        let Self::LiveWindowsVst3(parent) = self else {
-            return None;
-        };
-        let hwnd = parent.win32_hwnd()? as HWND;
-        if hwnd.is_null() {
-            return None;
-        }
-        // If either query fails, retain the normal host negotiation.
-        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        if monitor.is_null() || unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
-            return None;
-        }
-        let area = info.rcWork;
-        Some(GuiSize {
-            width: area.right.abs_diff(area.left),
-            height: area.bottom.abs_diff(area.top),
-        })
     }
 
     /// An explicit 100% report is authoritative too. Only query the HWND when
@@ -300,22 +265,21 @@ fn sync_attached_frame(
     };
     // Do not hold the controller lock across native window queries. Revalidate
     // the attachment below before consuming its pending resize.
-    #[cfg(windows)]
-    let work_area = {
-        let parent = attachment
-            .session(&mut runtime.lock())
-            .and_then(|s| s.parent);
-        parent.and_then(GuiParent::live_work_area)
+    let (policy, parent) = {
+        let mut state = runtime.lock();
+        let Some(parent) = attachment.session(&mut state).and_then(|s| s.parent) else {
+            return;
+        };
+        (state.host_policy, parent)
     };
-    #[cfg(not(windows))]
-    let work_area = None;
+    let bound = policy.frame_bound(parent, layout.scale());
     let size = {
         let mut state = runtime.lock();
         let Some(session) = attachment.session(&mut state) else {
             return;
         };
         session.frame_sync_queued = false;
-        layout.take_frame_resize(work_area)
+        layout.take_frame_resize(bound)
     };
     let Some(size) = size else {
         return;

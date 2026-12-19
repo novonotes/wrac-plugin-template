@@ -1,10 +1,10 @@
-use super::resize::GuiResizePolicy;
+use super::resize::{FrameBound, GuiResizePolicy};
 use super::*;
 use crate::dpi::GuiDpiPolicy;
 use crate::runtime::WxpGuiRuntime;
 use crate::window::ParentWindowHandle;
 use wrac_clap_adapter::interface::HostGui;
-use wrac_host_context::DetectedHost;
+use wrac_host_context::{DetectedHost, HostFamily};
 use wxp::dpi::LogicalSize;
 
 fn test_layout(dpi_policy: GuiDpiPolicy) -> HostGuiLayout {
@@ -130,7 +130,7 @@ fn begin_inferred_attachment(controller: &WxpGuiController, scale: f64) {
 }
 
 fn dispatch_frame_resize(layout: &HostGuiLayout) -> PluginResult<()> {
-    if let Some(size) = layout.take_frame_resize(None) {
+    if let Some(size) = layout.take_frame_resize(FrameBound::Unbounded) {
         layout.request_host_resize(size, |_| Ok(()))?;
     }
     Ok(())
@@ -279,7 +279,7 @@ fn requests_resize_when_scale_changes_after_the_host_reads_the_initial_size() {
 }
 
 #[test]
-fn fits_live_opening_frame_for_both_early_and_late_scale_reports() {
+fn fits_opening_frame_for_both_early_and_late_scale_reports() {
     for early_report in [false, true] {
         let layout = test_layout(GuiDpiPolicy::Windows);
         if early_report {
@@ -288,22 +288,25 @@ fn fits_live_opening_frame_for_both_early_and_late_scale_reports() {
             // The host has not yet made room for the scaled minimum.
             layout.store_accepted_size(size(500, 350));
         }
-        let area = Some(size(1000, 700));
+        let limit = size(968, 620);
         layout.begin_attachment(WindowScale::Host(2.0));
-        let fitted = layout.take_frame_resize(area).unwrap();
+        let fitted = layout.take_frame_resize(FrameBound::Fit(limit)).unwrap();
         assert_eq!(dimensions(fitted), (968, 620));
         layout.store_accepted_size(fitted);
         layout.prepare_for_new_session();
         layout.begin_attachment(WindowScale::Host(2.0));
-        assert!(layout.take_frame_resize(area).is_none());
+        assert!(layout.take_frame_resize(FrameBound::Unbounded).is_none());
+        assert_eq!(dimensions(layout.host_size()), (968, 620));
     }
 }
 
 #[test]
-fn live_work_area_never_forces_an_editor_below_its_minimum() {
+fn frame_bound_never_forces_an_editor_below_its_minimum() {
     let layout = test_layout(GuiDpiPolicy::Windows);
     layout.begin_attachment(WindowScale::Host(1.0));
-    let fitted = layout.take_frame_resize(Some(size(250, 500))).unwrap();
+    let fitted = layout
+        .take_frame_resize(FrameBound::Fit(size(250, 500)))
+        .unwrap();
     assert_eq!(dimensions(fitted), (300, 400));
 }
 
@@ -327,16 +330,16 @@ fn reconciles_preferred_size_at_parent_dpi_on_first_attach_and_reopen() {
     let layout = test_layout(GuiDpiPolicy::Windows);
     layout.begin_attachment(WindowScale::Parent(1.25));
     // This default is above the minimum. The preference still follows the native DPI.
-    let preferred = layout.take_frame_resize(None).unwrap();
+    let preferred = layout.take_frame_resize(FrameBound::Unbounded).unwrap();
     assert_eq!(dimensions(preferred), (750, 500));
     layout.store_accepted_size(preferred);
     layout.prepare_for_new_session();
     layout.begin_attachment(WindowScale::Parent(1.25));
-    assert!(layout.take_frame_resize(None).is_none());
+    assert!(layout.take_frame_resize(FrameBound::Unbounded).is_none());
 
     layout.prepare_for_new_session();
     layout.begin_attachment(WindowScale::Parent(1.0));
-    let reopened = layout.take_frame_resize(None).unwrap();
+    let reopened = layout.take_frame_resize(FrameBound::Unbounded).unwrap();
     assert_eq!(dimensions(reopened), (600, 400));
 }
 
@@ -350,7 +353,7 @@ fn preserves_preference_when_host_truncates_resize_at_new_dpi_before_poll() {
     layout.update_attached_scale(WindowScale::Parent(1.25), WINDOWS_PARENT);
     let accepted = layout.clamp_host_size(adjusted);
     layout.store_accepted_size(accepted);
-    assert!(layout.take_frame_resize(None).is_none());
+    assert!(layout.take_frame_resize(FrameBound::Unbounded).is_none());
 
     layout.update_attached_scale(WindowScale::Parent(1.0), WINDOWS_PARENT);
     layout.prepare_for_new_session();
@@ -386,7 +389,7 @@ fn tolerates_host_truncating_the_scaled_frame_before_reporting_scale() {
     });
     layout.begin_attachment(WindowScale::Host(1.5));
 
-    assert!(layout.take_frame_resize(None).is_none());
+    assert!(layout.take_frame_resize(FrameBound::Unbounded).is_none());
 }
 
 #[test]
@@ -394,7 +397,7 @@ fn never_requests_attached_scale_resize_on_macos_or_linux() {
     for policy in [GuiDpiPolicy::Macos, GuiDpiPolicy::Linux] {
         let layout = test_layout(policy);
         layout.begin_attachment(WindowScale::Host(2.0));
-        assert!(layout.take_frame_resize(None).is_none());
+        assert!(layout.take_frame_resize(FrameBound::Unbounded).is_none());
     }
 }
 
