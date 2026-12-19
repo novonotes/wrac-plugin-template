@@ -162,17 +162,20 @@ impl WxpGuiController {
     }
 
     fn correct_host_scale(&self, scale: f64, parent: Option<StoredParentWindow>) -> f64 {
-        if !is_cubase_vst3(&self.host_context) {
+        if self.host_context.plugin_format != PluginFormat::Vst3
+            || !matches!(
+                self.host_context.host().family,
+                HostFamily::SteinbergCubase | HostFamily::FlStudio
+            )
+        {
             return scale;
         }
-        // Cubase 10 on Windows has been observed to report integer VST3 scale factors
-        // even when the editor is hosted on a fractional-DPI monitor. The host parent
-        // HWND is the closest source of truth for the actual size conversion.
+        // Cubase 10 can round fractional scales and FL Studio can keep reporting
+        // the startup scale after a Windows display change. WebView2 follows the
+        // parent HWND, so use its effective DPI once the editor is attached.
         let corrected = parent.and_then(native_scale_for_parent).unwrap_or(scale);
         if (corrected - scale).abs() > f64::EPSILON {
-            log::info!(
-                "wxp controller: corrected Cubase VST3 host scale from {scale} to {corrected}"
-            );
+            log::info!("wxp controller: corrected VST3 host scale from {scale} to {corrected}");
         }
         corrected
     }
@@ -816,7 +819,7 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
         }
         let reported_scale = self.runtime.lock().reported_scale;
         // An explicit report takes precedence, including 100%, subject to the existing
-        // Cubase correction once the HWND is known.
+        // host-specific correction once the HWND is known.
         let scale = match reported_scale {
             Some(scale) => WindowScale::Host(self.correct_host_scale(scale, parent.dpi_window())),
             None => match parent.inferred_scale(reported_scale) {
