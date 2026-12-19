@@ -333,6 +333,9 @@ fn reconciles_preferred_size_at_parent_dpi_on_first_attach_and_reopen() {
     let preferred = layout.take_frame_resize(FrameBound::Unbounded).unwrap();
     assert_eq!(dimensions(preferred), (750, 500));
     layout.store_accepted_size(preferred);
+    // A drag immediately after attachment must respect the new minimum even
+    // when the unscaled opening frame was already larger than that minimum.
+    assert_eq!(dimensions(layout.clamp_host_size(size(1, 1))), (375, 250));
     layout.prepare_for_new_session();
     layout.begin_attachment(WindowScale::Parent(1.25));
     assert!(layout.take_frame_resize(FrameBound::Unbounded).is_none());

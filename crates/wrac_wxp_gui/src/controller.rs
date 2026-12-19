@@ -669,11 +669,11 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
                 state.host_policy,
             )
         };
-        let scale = policy.correct_scale(scale, parent.and_then(GuiParent::dpi_window));
+        let effective = policy.reported_scale(scale, parent.and_then(GuiParent::dpi_window));
+        let scale = effective.value();
         match parent {
             Some(parent) => {
-                self.layout
-                    .update_attached_scale(WindowScale::Host(scale), parent);
+                self.layout.update_attached_scale(effective, parent);
             }
             None => self.layout.set_scale_before_attach(scale),
         }
@@ -802,7 +802,7 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
         // An explicit report takes precedence, including 100%, subject to the existing
         // host-specific correction once the HWND is known.
         let scale = match reported_scale {
-            Some(scale) => WindowScale::Host(policy.correct_scale(scale, parent.dpi_window())),
+            Some(scale) => policy.reported_scale(scale, parent.dpi_window()),
             None => match parent.inferred_scale(reported_scale) {
                 Some(scale) => WindowScale::Parent(scale),
                 None => WindowScale::Host(self.layout.scale()),

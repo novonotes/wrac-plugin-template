@@ -2,7 +2,7 @@ use wrac_clap_adapter::interface::GuiSize;
 use wrac_host_context::{HostContext, HostFamily, PluginFormat};
 
 use super::resize::FrameBound;
-use super::scale::{GuiParent, native_scale_for_parent};
+use super::scale::{GuiParent, WindowScale, native_scale_for_parent};
 use crate::window::StoredParentWindow;
 
 /// VST3 host identity is stable for the controller's lifetime. Keep Cubase's
@@ -28,19 +28,28 @@ impl HostPolicy {
         }
     }
 
-    pub(super) fn correct_scale(self, scale: f64, parent: Option<StoredParentWindow>) -> f64 {
+    pub(super) fn reported_scale(
+        self,
+        scale: f64,
+        parent: Option<StoredParentWindow>,
+    ) -> WindowScale {
         if !matches!(self, Self::CubaseVst3 | Self::FlStudioVst3) {
-            return scale;
+            return WindowScale::Host(scale);
         }
         // Cubase 10 can round fractional scales and FL Studio can keep reporting
         // its startup scale. Reconcile with WebView2's parent DPI on attachment
-        // and scale reports only. A silent change while open waits for reattachment
-        // rather than starting a second DPI observer for hosts reporting scale.
+        // and scale reports only. Silent changes while open wait for reattachment.
         let corrected = parent.and_then(native_scale_for_parent).unwrap_or(scale);
         if (corrected - scale).abs() > f64::EPSILON {
             log::info!("wxp controller: corrected VST3 host scale from {scale} to {corrected}");
+            // FL Studio still holds the opening proposal at its startup scale.
+            // Even if that frame exceeds the new minimum, renegotiate it at the
+            // parent DPI so subsequent drags cannot use the old minimum.
+            if matches!(self, Self::FlStudioVst3) {
+                return WindowScale::Parent(corrected);
+            }
         }
-        corrected
+        WindowScale::Host(corrected)
     }
 
     pub(super) fn frame_bound(self, parent: GuiParent, scale: f64) -> FrameBound {
