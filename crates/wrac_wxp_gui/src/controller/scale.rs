@@ -263,13 +263,23 @@ fn sync_attached_frame(
     let (Some(runtime), Some(layout)) = (weak_runtime.upgrade(), weak_layout.upgrade()) else {
         return;
     };
+    // Do not hold the controller lock across native window queries. Revalidate
+    // the attachment below before consuming its pending resize.
+    let (policy, parent) = {
+        let mut state = runtime.lock();
+        let Some(parent) = attachment.session(&mut state).and_then(|s| s.parent) else {
+            return;
+        };
+        (state.host_policy, parent)
+    };
+    let bound = policy.frame_bound(parent, layout.scale());
     let size = {
         let mut state = runtime.lock();
         let Some(session) = attachment.session(&mut state) else {
             return;
         };
         session.frame_sync_queued = false;
-        layout.take_frame_resize()
+        layout.take_frame_resize(bound)
     };
     let Some(size) = size else {
         return;
