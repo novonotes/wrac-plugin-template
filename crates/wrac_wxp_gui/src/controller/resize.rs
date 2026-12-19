@@ -30,8 +30,7 @@ struct LayoutState {
     // Consumed before entering the host. Only a new attachment or effective
     // scale change starts another negotiation after acceptance or rejection.
     frame_goal: Option<FrameGoal>,
-    // Active host (or Cubase-corrected) DPI scale shared across CLAP callbacks and resize
-    // commands.
+    // Effective DPI scale shared across CLAP callbacks and resize commands.
     scale: f64,
     // Preferred editor size in 100% logical pixels. Storing the logical baseline instead of
     // rescaling rounded physical integers avoids rounding drift across DPI changes and keeps
@@ -170,7 +169,7 @@ impl HostGuiLayout {
     }
 
     /// Consume pending geometry work before entering the host, even if it refuses.
-    pub(super) fn take_frame_resize(&self) -> Option<GuiSize> {
+    pub(super) fn take_frame_resize(&self, live_work_area: Option<GuiSize>) -> Option<GuiSize> {
         let mut state = self.state.lock();
         let goal = state.frame_goal.take()?;
         let preferred = self.preferred_size_at_scale(state.preferred_logical_size, state.scale);
@@ -183,7 +182,30 @@ impl HostGuiLayout {
                     || actual.height < (self.limits.min.height as f64 * state.scale).floor() as u32
             }
         };
-        needs_resize.then_some(preferred)
+        let Some(area) = live_work_area else {
+            return needs_resize.then_some(preferred);
+        };
+        // Live's floating window needs space for both borders and the title bar
+        // (about 16 x 40 logical pixels in total). Only cap automatic proposals,
+        // never user resizes. An editor's minimum still wins on a tiny screen.
+        let chrome = self.scale_layout_size(
+            GuiSize {
+                width: 16,
+                height: 40,
+            },
+            state.scale,
+        );
+        let min = self.scaled_limits(state.scale).min;
+        let target = if needs_resize { preferred } else { actual };
+        let fitted = GuiSize {
+            width: target
+                .width
+                .min(area.width.saturating_sub(chrome.width).max(min.width)),
+            height: target
+                .height
+                .min(area.height.saturating_sub(chrome.height).max(min.height)),
+        };
+        (actual.width != fitted.width || actual.height != fitted.height).then_some(fitted)
     }
 
     /// Asks the host for `size` and returns the host size that is in effect afterwards.

@@ -767,7 +767,7 @@ impl PluginGuiMainThreadExtension for WxpGuiController {
 
     fn set_parent(&self, window: HostWindow) -> PluginResult<()> {
         log::debug!("wxp controller: set_parent called");
-        let parent = GuiParent::new(window, self.host_context.plugin_format);
+        let parent = GuiParent::new(window, &self.host_context);
         let (generation, needs_parent_lease) = {
             let state = self.runtime.lock();
             let session = state.session.as_ref().ok_or(PluginError::InvalidState)?;
