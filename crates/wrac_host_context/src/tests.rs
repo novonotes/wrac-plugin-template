@@ -12,6 +12,10 @@ fn detects_wrapper_format_from_clap_host_name() {
         PluginFormat::detect("Logic Pro (CLAP-as-AU)"),
         PluginFormat::Au
     );
+    assert_eq!(
+        PluginFormat::detect("CLAP-Wrapper-As-Standalone"),
+        PluginFormat::Standalone
+    );
     assert_eq!(PluginFormat::detect("Native CLAP"), PluginFormat::Unknown);
 }
 

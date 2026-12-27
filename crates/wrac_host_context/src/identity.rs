@@ -14,7 +14,7 @@ pub(super) fn host_from_wrapper_if_needed(
             PluginFormat::Au => " (CLAP-as-AUv2)",
             PluginFormat::Vst3 => " (CLAP-as-VST3)",
             PluginFormat::Aax => " (CLAP-as-AAX)",
-            PluginFormat::Unknown => "",
+            PluginFormat::Standalone | PluginFormat::Unknown => "",
         };
         let name = if suffix.is_empty() {
             Some(name)

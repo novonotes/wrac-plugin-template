@@ -75,13 +75,26 @@ pub enum PluginFormat {
     Vst3,
     Au,
     Aax,
+    /// The standalone app built by clap-wrapper. There is no DAW around the plugin.
+    Standalone,
     Unknown,
 }
 
 impl PluginFormat {
-    /// Detects the outer wrapper format from clap-wrapper's host name suffix.
+    /// Whether a wrapper attaches the plugin entry to the main thread before creating plugins.
     ///
-    /// Native CLAP hosts do not carry this suffix, so absence is reported as `Unknown`
+    /// Native CLAP hosts and the standalone app use the CLAP entry directly, so the adapter has
+    /// to attach on their behalf.
+    pub const fn wrapper_attaches_main_thread(self) -> bool {
+        match self {
+            Self::Vst3 | Self::Au | Self::Aax => true,
+            Self::Standalone | Self::Unknown => false,
+        }
+    }
+
+    /// Detects the outer wrapper format from the host name reported by clap-wrapper.
+    ///
+    /// Native CLAP hosts do not carry a wrapper name, so absence is reported as `Unknown`
     /// instead of guessing from the process name.
     pub fn detect(clap_host_name: &str) -> Self {
         let normalized = clap_host_name.to_ascii_lowercase();
@@ -91,6 +104,10 @@ impl PluginFormat {
             Self::Au
         } else if normalized.contains("clap-as-aax") {
             Self::Aax
+        } else if normalized == "clap-wrapper-as-standalone" {
+            // The standalone host reports a fixed name instead of a suffix. Matching it keeps
+            // detection independent of the executable name, which every product chooses itself.
+            Self::Standalone
         } else {
             Self::Unknown
         }
@@ -101,6 +118,7 @@ impl PluginFormat {
             Self::Vst3 => "vst3",
             Self::Au => "au",
             Self::Aax => "aax",
+            Self::Standalone => "standalone",
             Self::Unknown => "unknown",
         }
     }

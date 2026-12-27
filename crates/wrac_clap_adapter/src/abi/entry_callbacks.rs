@@ -5,7 +5,7 @@ use clap_sys::factory::plugin_factory::{CLAP_PLUGIN_FACTORY_ID, clap_plugin_fact
 use clap_sys::host::clap_host;
 use clap_sys::plugin::{clap_plugin, clap_plugin_descriptor};
 use clap_sys::version::clap_version_is_compatible;
-use wrac_host_context::{HostContext, PluginFormat};
+use wrac_host_context::HostContext;
 
 use super::ffi::{ffi_bool, ffi_ptr, ffi_u32, ffi_unit, four_char_code};
 use super::{
@@ -335,7 +335,7 @@ pub(crate) unsafe extern "C" fn factory_create_plugin(
         let clap_host_name = unsafe { clap_host_name(host) };
         let (host_context, au_host_identifier) =
             HostContext::detect_current(clap_host_name.as_deref());
-        let attach_in_adapter = host_context.plugin_format == PluginFormat::Unknown;
+        let attach_in_adapter = !host_context.plugin_format.wrapper_attaches_main_thread();
         if attach_in_adapter {
             registration.entry.attach_main_thread();
         }
