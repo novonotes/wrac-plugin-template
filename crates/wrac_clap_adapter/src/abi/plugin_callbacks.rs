@@ -18,7 +18,6 @@ use clap_sys::process::{
     CLAP_PROCESS_CONTINUE, CLAP_PROCESS_CONTINUE_IF_NOT_QUIET, CLAP_PROCESS_ERROR,
     CLAP_PROCESS_SLEEP, CLAP_PROCESS_TAIL, clap_process, clap_process_status,
 };
-use wrac_host_context::PluginFormat;
 
 use super::audio_buffers::audio_buffers;
 use super::ffi::{ffi_bool, ffi_ptr, ffi_status, ffi_unit};
@@ -147,7 +146,10 @@ pub(super) unsafe extern "C" fn plugin_destroy(plugin: *const clap_plugin) {
             log::warn!("plugin.destroy: missing plugin instance");
             return;
         };
-        let detach_in_adapter = instance.host_context.plugin_format == PluginFormat::Unknown;
+        let detach_in_adapter = !instance
+            .host_context
+            .plugin_format
+            .wrapper_attaches_main_thread();
         let registration = instance.registration;
         let guard = instance.enter_lifecycle_blocking();
         instance
